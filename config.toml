@@ -1,0 +1,26 @@
+[polling]
+ebpf_interval_ms = 10
+cupti_interval_ms = 50
+nvml_interval_ms = 50
+
+[filter]
+ema_alpha = 0.3
+enter_dwell_cycles = 3
+exit_dwell_cycles = 5
+
+[thresholds]
+# CPU Cache: enter at 35% EMA, exit at 15% EMA
+cpu_cache_starved_enter_pct = 35.0
+cpu_cache_starved_exit_pct = 15.0
+
+# GPU L2: enter at < 20% hit rate, exit at > 50% hit rate
+gpu_l2_thrashed_enter_pct = 20.0
+gpu_l2_thrashed_exit_pct = 50.0
+
+# VRAM BW: enter at > 85% utilization, exit at < 60%
+vram_saturated_enter_pct = 85.0
+vram_saturated_exit_pct = 60.0
+
+# Thermal: enter when clock drops below 85% of max, exit at 95%
+thermal_clock_drop_pct = 85.0
+thermal_clock_recovery_pct = 95.0
