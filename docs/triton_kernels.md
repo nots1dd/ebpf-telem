@@ -4,8 +4,14 @@
 
 The kernel portfolio contains five FlashAttention variants. All five share a single
 Triton JIT kernel implementation (`_flash_attn_kernel`). The kernel configs (BLOCK_M,
-BLOCK_N, num_warps, num_stages) are computed from GPU properties at startup, not
-hardcoded. The same kernel implementations run on any GPU -- only the configs change.
+BLOCK_N, num_warps, num_stages) can be computed from GPU properties at startup via
+`build_dynamic_portfolio()`. The same kernel implementations run on any GPU -- only
+the configs change.
+
+> **Caveat:** the per-kernel entry-point *defaults* (in `attention_*.py`) and
+> `build_default_portfolio()` still use hardcoded configs. Only
+> `build_dynamic_portfolio()` (and, as of this fix, the `get_kernel_for_state`
+> convenience function) compute configs from the GPU.
 
 ## GPU-Aware Configuration
 
@@ -21,7 +27,7 @@ portfolio = build_dynamic_portfolio()  # queries GPU, computes configs
 This calls `gpu_config.py` which reads:
 
 - `torch.cuda.get_device_properties()` -- shared memory, SM count, L2 cache, max warps
-- `pynvml` -- memory bus width, memory clock (for bandwidth calculation)
+- `pynvml` (from `nvidia-ml-py`) -- memory bus width, memory clock (for bandwidth calculation)
 
 Then computes configs based on:
 
@@ -148,6 +154,10 @@ from triton_kernels.portfolio import get_kernel_for_state, HardwareState
 output = get_kernel_for_state(HardwareState.OPTIMISTIC, Q=Q, K=V, V=V)
 ```
 
+`get_kernel_for_state` builds a GPU-aware portfolio on first use (same code path as
+`build_dynamic_portfolio()`), so standalone use and the benchmark sweep exercise the
+same configs as adaptive dispatch.
+
 ## Kernel Algorithm
 
 All variants implement FlashAttention with online softmax:
@@ -175,6 +185,21 @@ In production (via vLLM dispatcher):
 In benchmarks:
 - The benchmark harness directly calls `get_kernel_for_state()` with a forced state
 - No SHM involved; the state is set programmatically per scenario
+
+### Benchmark Results Caveat
+
+`results/benchmark_gpu_aware.json` was generated **before** the benchmark sweep was
+wired to the GPU-aware configs. It therefore shows the *hardcoded default* configs,
+not the dynamic ones:
+
+- `baseline_optimistic_s128_b1`: p50 0.85ms, **p99 4.01ms**
+- `baseline_cpu_starved_s128_b1`: p50 0.42ms, p99 1.67ms
+
+The optimistic kernel's p99 tail (4.01ms vs 1.67ms for cpu_starved) is exactly the
+artefact of tile sizes that do not fit this GPU's shared memory per SM, which is
+what `gpu_config.py` is meant to fix. **The dynamic configs have not been
+benchmarked yet** — re-run `benchmarks/run_all.py` after this wiring change to
+validate them.
 
 ## Constraints
 

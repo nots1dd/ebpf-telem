@@ -87,7 +87,7 @@ _portfolio: Optional[KernelPortfolio] = None
 def get_kernel_for_state(state: HardwareState, **kwargs):
     global _portfolio
     if _portfolio is None:
-        _portfolio = build_default_portfolio()
+        _portfolio = build_dynamic_portfolio()
     return _portfolio.dispatch(state=state, **kwargs)
 
 

@@ -27,14 +27,32 @@ class ShmReader:
         self._path = path
         self._fd: Optional[int] = None
         self._mm: Optional[mmap.mmap] = None
+        self._available = False
 
     def open(self):
-        self._fd = os.open(self._path, os.O_RDONLY)
-        self._mm = mmap.mmap(self._fd, 1, mmap.MAP_SHARED, mmap.PROT_READ)
+        """Open the shared memory file.
+
+        If the file is missing or empty (daemon not running yet), the reader
+        degrades gracefully: `read_state` will report OPTIMISTIC instead of
+        raising.
+        """
+        try:
+            self._fd = os.open(self._path, os.O_RDONLY)
+            if os.fstat(self._fd).st_size < 1:
+                os.close(self._fd)
+                self._fd = None
+                self._available = False
+                return
+            self._mm = mmap.mmap(self._fd, 1, mmap.MAP_SHARED, mmap.PROT_READ)
+            self._available = True
+        except FileNotFoundError:
+            self._available = False
 
     def read_state(self) -> HardwareState:
         if self._mm is None:
             self.open()
+        if not self._available or self._mm is None:
+            return HardwareState.OPTIMISTIC
         self._mm.seek(0)
         raw = self._mm.read(1)
         if raw:

@@ -1,45 +1,32 @@
 # Telemetry Daemon
 
-The daemon is a Rust binary (`ebpf-telem-daemon`) that polls CPU and GPU hardware
-counters, applies filtering, evaluates a priority state machine, and writes the
-resulting hardware state to shared memory.
+The daemon is a C binary (`daemon/ebpf-telem-daemon`) that polls CPU and GPU
+hardware counters, applies filtering, evaluates a priority state machine, and
+writes the resulting hardware state byte to shared memory.
 
 ## Architecture
 
 ```
-main.rs
-  |-- config.rs        (TOML parsing)
-  |-- ebpf/            (CPU monitoring)
-  |     +-- cpu_monitor.rs   (eBPF perf counters + sysfs fallback)
-  |-- gpu/             (GPU monitoring)
-  |     +-- mod.rs           (tier detection, GpuMonitor orchestration)
-  |     +-- nvml_ffi.rs      (raw FFI bindings to libnvidia-ml.so)
-  |     +-- nvml_monitor.rs  (NVML polling: clocks, temp, bus width)
-  |     +-- cupti_monitor.rs (CUPTI stub -- L2 hit rate, DRAM BW)
-  |-- filter.rs        (EMA, Hysteresis, DwellTimer)
-  |-- state_machine.rs (priority state machine)
-  |-- shm.rs           (shared memory writer)
-  |-- telemetry.rs     (stub CPU/GPU metric pollers)
-  |-- tests.rs         (unit tests)
+src/main.c              (CLI, polling loop, signal handling)
+  |-- src/config.c      (hand-written TOML parser + GPU tier detection)
+  |-- src/ebpf_cpu_monitor.c   (libbpf backend: perf-event LLC counters)
+  |-- src/perf_counter.c       (raw perf_event_open fallback)
+  |-- src/gpu.c         (NVML polling: clocks, temp, bus width, tier)
+  |-- src/filter.c      (EMA, Hysteresis, DwellTimer, FilterPipeline)
+  |-- src/state_machine.c      (priority state machine)
+  |-- src/shm.c         (shared memory writer)
+  |-- src/log.c         (stderr logger, EBPF_TELEM_LOG level)
 ```
+
+The eBPF ELF (`ebpf/cpu_cache_monitor.o`) is embedded into the binary as a
+binary blob (`ld -r -b binary`) and loaded via `bpf_object__open_mem`.
 
 ## Main Loop
 
-The daemon runs a single-threaded polling loop in `main.rs`:
+The daemon runs a single-threaded polling loop in `main.c`:
 
-```rust
-loop {
-    let cpu_metrics = ebpf_ctx.poll()?;
-    let gpu_metrics = gpu_ctx.poll()?;
-    let unified_state = state_machine.evaluate(&cpu_metrics, &gpu_metrics);
-    shm.write_state(unified_state)?;
-    thread::sleep(poll_interval);
-}
-```
-
-Each iteration:
-1. Reads CPU metrics (LLC miss rate, run queue length, NUMA faults)
-2. Reads GPU metrics (clocks, temperature, L2 hit rate if available)
+1. Reads CPU metrics (LLC miss rate, run queue length) from the eBPF backend
+2. Reads GPU metrics (clocks, temperature, L2/DRAM if available) via NVML
 3. Feeds metrics through filter pipelines into the state machine
 4. Writes the resulting state byte to shared memory
 5. Sleeps for the configured polling interval
@@ -53,6 +40,7 @@ Options:
   -s, --shm-path <PATH>    Shared memory path [default: /dev/shm/ebpf-telem-state]
   -g, --gpu-index <INDEX>  GPU device index [default: 0]
   -c, --config <PATH>      Config file path [default: config.toml]
+  -v, --verbose            Debug logging
 ```
 
 ## Configuration (`config.toml`)
@@ -75,24 +63,19 @@ gpu_l2_thrashed_enter_pct = 20.0     # Enter when L2 hit rate < 20%
 gpu_l2_thrashed_exit_pct = 50.0      # Exit when L2 hit rate > 50%
 vram_saturated_enter_pct = 85.0      # Enter when BW > 85% of max
 vram_saturated_exit_pct = 60.0       # Exit when BW < 60% of max
-thermal_clock_drop_pct = 85.0        # Enter when clock < 85% of max
-thermal_clock_recovery_pct = 95.0    # Exit when clock > 95% of max
 ```
-
-Note: `enter_dwell_cycles` is used for both entry and exit dwell timers in the
-current implementation.
 
 ## Components
 
-### Config (`config.rs`)
+### Config (`config.c`)
 
-Deserializes `config.toml` into `Config`, `PollingConfig`, `FilterConfig`, and
-`Thresholds` structs using serde. The `load()` function reads the TOML file and
-returns the parsed config.
+Hand-written TOML parser with an offsetof table mapping config keys to struct
+fields. Parses `[polling]`, `[filter]`, and `[thresholds]` sections into a
+`Config` struct.
 
-### GPU Tier Detection (`gpu/mod.rs`)
+### GPU Tier Detection (`gpu.c`)
 
-On startup, the daemon queries NVML for the GPU architecture via
+On startup the daemon queries NVML for the GPU architecture via
 `nvmlDeviceGetArchitecture()` and classifies it:
 
 - Hopper/Blackwell/Rubin -> `DataCenter` (Tier 1)
@@ -100,119 +83,121 @@ On startup, the daemon queries NVML for the GPU architecture via
 - Everything else -> `Legacy` (Tier 3)
 
 If the architecture query fails (returns UNKNOWN), it defaults to `Legacy`.
+On `Legacy` GPUs the L2 and VRAM state checks are skipped.
 
-### NVML Monitor (`gpu/nvml_monitor.rs`)
+### NVML Monitor (`gpu.c`)
 
-Reads real GPU metrics via raw FFI to `libnvidia-ml.so`:
+Reads real GPU metrics via `libnvidia-ml.so`:
 - Current SM clock and max SM clock
 - Current memory clock and max memory clock
 - GPU temperature
 - Memory bus width
 - Computed max memory bandwidth: `(bus_width / 8) * mem_clock_hz / 1e9` GB/s
-- Throttle detection: SM clock < 85% of max
+- Thermal throttle detection: `nvmlDeviceGetCurrentClocksThrottleReasons()`,
+  checking the SW/HW thermal-slowdown bits. Falls back to comparing the current
+  temperature against the driver's slowdown threshold
+  (`NVML_TEMPERATURE_THRESHOLD_SLOWDOWN`). A clock-ratio heuristic is
+  deliberately **not** used: an idle GPU downclocks to its base clock, which is
+  normal power management, not thermal throttling.
 
-The `NvmlGuard` struct provides RAII initialization/shutdown of the NVML library.
+### CPU Monitor (`ebpf_cpu_monitor.c`)
 
-### CUPTI Monitor (`gpu/cupti_monitor.rs`)
+Dual-backend CPU monitor:
 
-Currently a stub that returns zero values for L2 hit rate, DRAM read bandwidth,
-and DRAM utilization. The stub is used on Tier 3 GPUs where CUPTI is disabled.
-Full CUPTI PM Sampling integration is planned for a future phase.
+**eBPF backend** (requires `cap_bpf` + `cap_perfmon`):
+- Loads the embedded eBPF ELF via `bpf_object__open_mem`
+- Attaches `handle_cache_ref` to the `cache-references` hardware counter and
+  `handle_cache_miss` to the `cache-misses` counter on all CPUs via
+  `perf_event_open()` (references includes misses; miss rate is
+  `misses / references`). Both programs are `SEC("perf_event")` programs
+  attached to already-open perf event fds, so nothing reads tracefs.
+- Reads the per-CPU counters map and sums across CPUs
+- Computes LLC miss rate from the summed `cache-misses` / `cache-references`
+  counters read from the map
 
-### CPU Monitor (`ebpf/cpu_monitor.rs`)
+**perf counter fallback** (`perf_counter.c`):
+- If libbpf cannot load/attach (e.g. no capabilities), falls back to raw
+  `perf_event_open(2)` counters for `cache-misses` / `cache-references`
+- Works under `cap_perfmon` alone
 
-The CPU monitor uses a dual-backend approach:
-
-**eBPF backend** (requires root or `CAP_BPF`):
-- Loads the eBPF ELF from embedded bytes via aya
-- Attaches `handle_cache_ref` and `handle_cache_miss` to LLC hardware counters
-  on all CPUs via `perf_event_open()`
-- Attaches `handle_sched_switch` to the `sched:sched_switch` tracepoint
-- Reads the `cpu_counters` per-CPU array map and sums across CPUs
-- Computes LLC miss rate as `(delta_misses / delta_refs) * 100`
-
-**Sysfs fallback** (no root required):
-- Reads `cache-references` and `cache-misses` from
-  `/sys/bus/event_source/devices/cpu/events/`
-- Same delta-based miss rate calculation
-- Slightly higher overhead due to file I/O
-
-Both backends also read:
+Both backends read:
 - **Run queue length**: `procs_running` from `/proc/stat`
 - **NUMA faults**: `numa_fault` from `/proc/vmstat`
 
-### Filter Pipeline (`filter.rs`)
+### Filter Pipeline (`filter.c`)
 
-Each metric gets its own `FilterPipeline` instance containing:
+Each continuous metric (LLC miss rate, L2 hit rate, VRAM BW) gets its own
+`FilterPipeline` instance containing:
 - `EmaFilter`: exponential moving average with configurable alpha
 - `Hysteresis`: dual-threshold state tracker (enter/exit)
-- `DwellTimer`: requires N consecutive confirmed cycles
+- `DwellTimer`: requires N consecutive confirmed cycles (entry and exit)
 
-### State Machine (`state_machine.rs`)
+The thermal signal is a boolean NVML throttle flag, so it uses only a
+`DwellTimer` (no EMA/hysteresis) to confirm sustained throttling.
 
-Evaluates all four filter pipelines and selects the highest-priority active state.
-On Legacy GPUs, L2 and VRAM checks are skipped entirely.
+### State Machine (`state_machine.c`)
 
-The `GpuMetrics` struct expects `dram_max_bw_gbps` from NVML for VRAM utilization
-calculation. The `CpuMetrics` struct expects `llc_miss_rate_pct` as a percentage.
+Evaluates all filters and selects the highest-priority active state. Thermal
+enters after `enter_dwell_cycles` consecutive throttle reports and clears after
+`exit_dwell_cycles` clear reports. On Legacy GPUs, L2 and VRAM checks are
+skipped entirely.
 
-### Shared Memory Writer (`shm.rs`)
+### Shared Memory Writer (`shm.c`)
 
 Opens (or creates) the SHM file, truncates to 1 byte, and writes the state byte
-on each poll cycle. Uses `seek(0) + write_all` + `sync_all` to ensure durability.
+on each poll cycle via `lseek` + `write` + `fsync` (single-byte, atomic enough
+for the state atom).
 
 ## Building
 
 ```bash
-cd daemon
-cargo build --release
+cd ebpf && make          # build cpu_cache_monitor.o with clang
+cd daemon && make        # build daemon, embedding the eBPF blob
+cd daemon && make test   # run unit tests
 ```
 
-The `build.rs` script links against `libnvidia-ml.so` and `libcupti.so`. Both
-libraries must be present at build time even if CUPTI is not used at runtime.
-
-**Note**: The eBPF program (`ebpf/cpu_cache_monitor.o`) must be compiled with
-clang before building the daemon, as it is embedded via `include_bytes!`:
-
-```bash
-cd ebpf/ && make
-```
+Requires `libbpf` (via pkg-config), NVML headers (CUDA toolkit), and
+`clang`/`llvm` to compile the eBPF program.
 
 ## Running
 
+The daemon runs unprivileged. The binary carries file capabilities
+`cap_perfmon,cap_bpf=ep`:
+
 ```bash
-# Without root (eBPF attaches automatically if possible, falls back to sysfs)
-RUST_LOG=info ./target/release/ebpf-telem-daemon
+sudo setcap cap_perfmon,cap_bpf=ep daemon/ebpf-telem-daemon
 
-# With root (eBPF perf events attached for lowest-overhead monitoring)
-sudo RUST_LOG=info ./target/release/ebpf-telem-daemon
-
-# With custom config
-RUST_LOG=info ./target/release/ebpf-telem-daemon --config /path/to/config.toml
-
-# Target specific GPU
-RUST_LOG=info ./target/release/ebpf-telem-daemon --gpu-index 1
+./daemon/ebpf-telem-daemon --shm-path /dev/shm/ebpf-telem-state
 ```
 
-The daemon logs to stderr via `env_logger`. Set `RUST_LOG=info` for informational
-output or `RUST_LOG=debug` for verbose logging. When eBPF cannot attach (no root),
-a WARN-level message is logged and the daemon continues with sysfs counters.
+- `cap_perfmon` permits `perf_event_open` for the cpu-wide LLC hardware
+  counters (perf_event_paranoid=2).
+- `cap_bpf` permits loading and attaching BPF programs/maps.
+
+No tracefs access is needed: both BPF programs are `SEC("perf_event")` programs
+attached to already-open perf event fds, and run-queue length is read from
+`/proc/stat`.
+
+**Note**: file capabilities are cleared on every rebuild (`make`), so `setcap`
+must be re-run after rebuilding.
+
+Set `EBPF_TELEM_LOG=debug` for verbose logging. If the eBPF backend cannot be
+loaded, a WARN is logged and the daemon falls back to perf counters; if those
+are also unavailable, LLC metrics are reported as zero.
 
 ## Tests
 
 ```bash
-cd daemon
-cargo test
+cd daemon && make test
 ```
 
-Ten unit tests cover the filter pipeline, state machine, and config parsing.
-Tests use helper functions `default_filter_config()` and `default_thresholds()`
-to provide standard test configurations.
+14 unit tests in `daemon/tests/` cover the filter pipeline and state machine.
 
 ## Limitations
 
 - Single GPU only (hardcoded to `gpu_index` at startup)
-- CUPTI monitor is a stub (no real L2/DRAM metrics yet)
-- eBPF requires root or `CAP_BPF` for perf event attachment; sysfs fallback available
+- CUPTI monitor is a stub (no real L2/DRAM metrics yet); L2/VRAM states only
+  active on DataCenter/ModernConsumer tiers
 - The main loop uses a single polling interval for all sources (not per-source)
-- No graceful shutdown handling (runs until killed)
+- The eBPF path needs `cap_perfmon`+`cap_bpf`; without them the daemon silently
+  degrades to perf counters (run-queue/NUMA still work from `/proc`)

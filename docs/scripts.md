@@ -15,13 +15,14 @@ bash scripts/setup_env.sh
 ```
 
 Performs:
-1. Checks for required tools: `clang`, `bpftool`, `cargo`
+1. Checks for required tools: `clang`, `bpftool`, `make`, `cc`
 2. Installs `libbpf-dev`, `libelf-dev`, `zlib1g-dev` if missing
 3. Checks for CUDA toolkit (`nvcc`)
 4. Creates Python virtual environment in `triton-env/`
-5. Installs Python dependencies: `torch`, `triton`, `pynvml`
-6. Builds eBPF programs: `cd ebpf && make && make generate_skel`
-7. Builds the daemon: `cd daemon && cargo build --release`
+5. Installs Python dependencies: `torch`, `triton`, `nvidia-ml-py`
+6. Builds eBPF programs: `cd ebpf && make`
+7. Builds the daemon: `cd daemon && make`
+8. Prints the `setcap` command needed to grant the daemon capabilities
 
 ### `run_benchmark.sh`
 
@@ -33,7 +34,7 @@ bash scripts/run_benchmark.sh
 
 Performs:
 1. Creates timestamped output directory in `results/`
-2. Starts the daemon in background (with sudo)
+2. Starts the daemon in background (no sudo; the binary carries file caps)
 3. Waits 2 seconds for daemon initialization
 4. Runs `benchmarks/run_all.py` with 200 iterations
 5. Stops the daemon
@@ -98,8 +99,8 @@ For more control over benchmark parameters:
 ```bash
 source triton-env/bin/activate
 
-# Start daemon separately
-sudo ./daemon/target/release/ebpf-telem-daemon &
+# Start daemon separately (set caps once after build: sudo setcap cap_perfmon,cap_bpf=ep ./daemon/ebpf-telem-daemon)
+./daemon/ebpf-telem-daemon &
 
 # Run benchmarks with custom parameters
 python -m benchmarks.run_all \

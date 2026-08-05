@@ -9,7 +9,7 @@ a different hardware condition, and switches between them at runtime.
 
 The system has four major components:
 
-1. **eBPF Telemetry Daemon** (Rust) -- reads CPU and GPU hardware counters, applies
+1. **eBPF Telemetry Daemon** (C) -- reads CPU and GPU hardware counters, applies
    filtering, evaluates a state machine, and writes a 1-byte state atom to shared memory.
 2. **eBPF Programs** (C) -- kernel-space programs attached to perf events for LLC miss
    counting and context switch tracking.
@@ -31,7 +31,7 @@ The system has four major components:
           |   poll 10-100ms             |  poll 50ms
           v                             v
  +-----------------------------------------------------+
- |        Unified Telemetry Daemon (Rust)               |
+ |        Unified Telemetry Daemon (C)               |
  |  1. Read CPU metrics from sysfs / eBPF maps          |
  |  2. Read GPU metrics from NVML / CUPTI               |
  |  3. Filter each metric: EMA -> Hysteresis -> Dwell   |
@@ -70,7 +70,7 @@ The daemon classifies the current hardware condition into one of five states:
 | 1     | CPU Cache Starved    | LLC miss rate > 35% (EMA) for 30ms          | Smaller tiles, fewer warps |
 | 2     | GPU L2 Thrashed      | L2 hit rate < 20% (EMA) for 150ms           | Tiny tiles, bypass L2   |
 | 3     | VRAM Saturated       | Memory BW > 85% of max for 150ms            | Large tiles, high compute/BW ratio |
-| 4     | GPU Thermal Throttled| SM clock < 85% of max for 30ms              | Minimal tiles, low power draw |
+| 4     | GPU Thermal Throttled| NVML thermal slowdown flag for 30ms        | Minimal tiles, low power draw |
 
 When multiple conditions are active, priority order is:
 **Thermal > VRAM > L2 > CPU Cache > Optimistic**
@@ -165,13 +165,14 @@ Each hardware metric has its own independent filter pipeline instance.
 
 | Path                         | Purpose                                    |
 |------------------------------|--------------------------------------------|
-| `daemon/src/main.rs`        | Daemon entry point, CLI, polling loop       |
-| `daemon/src/filter.rs`      | EMA, Hysteresis, DwellTimer, FilterPipeline |
-| `daemon/src/state_machine.rs` | Priority state machine, metric evaluation |
-| `daemon/src/config.rs`      | TOML config parsing                         |
-| `daemon/src/shm.rs`         | Shared memory writer/reader                 |
-| `daemon/src/gpu/`           | GPU tier detection, NVML, CUPTI monitoring  |
-| `daemon/src/ebpf/`          | CPU cache monitoring via sysfs              |
+| `daemon/src/main.c`        | Daemon entry point, CLI, polling loop       |
+| `daemon/src/filter.c`      | EMA, Hysteresis, DwellTimer, FilterPipeline |
+| `daemon/src/state_machine.c` | Priority state machine, metric evaluation |
+| `daemon/src/config.c`      | TOML config parsing                         |
+| `daemon/src/shm.c`         | Shared memory writer/reader                 |
+| `daemon/src/gpu.c`         | GPU tier detection, NVML monitoring         |
+| `daemon/src/ebpf_cpu_monitor.c` | CPU cache monitoring via libbpf          |
+| `daemon/src/perf_counter.c` | Raw perf_event_open fallback backend       |
 | `ebpf/cpu_cache_monitor.c` | eBPF program for LLC miss counting          |
 | `triton_kernels/gpu_config.py` | GPU property queries, config computation |
 | `triton_kernels/portfolio.py` | Kernel portfolio manager, dynamic dispatch |

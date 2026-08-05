@@ -108,8 +108,8 @@ python -m benchmarks.run_all --output benchmark_results.json --num-iterations 20
 ### Full Suite with Daemon
 
 ```bash
-# Terminal 1: Start daemon
-sudo ./daemon/target/release/ebpf-telem-daemon &
+# Terminal 1: Start daemon (set caps once after build)
+./daemon/ebpf-telem-daemon &
 
 # Terminal 2: Run benchmarks
 bash scripts/run_benchmark.sh

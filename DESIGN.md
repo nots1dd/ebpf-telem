@@ -38,7 +38,7 @@ appropriate kernel in nanoseconds.
          |  Poll 10-100ms          |
          v                         v
 +--------------------------------------------------+
-|         Unified Telemetry Daemon (Rust)          |
+|         Unified Telemetry Daemon (C)          |
 |  1. Detect GPU Tier (DataCenter/Consumer/Legacy) |
 |  2. Ingest OS + GPU data streams                 |
 |  3. EMA + Hysteresis + Dwell Timer filtering     |
@@ -127,9 +127,9 @@ appropriate kernel in nanoseconds.
 
 | Property | Value |
 |----------|-------|
-| **Trigger** | SM clock < 85% of max for 3 cycles |
-| **Exit** | SM clock > 95% of max for 5 cycles |
-| **Metric Source** | NVML `nvmlDeviceGetClockInfo` + `nvmlDeviceGetCurrentClocksThrottleReasons` |
+| **Trigger** | NVML thermal-slowdown flag set for 3 cycles |
+| **Exit** | Flag clear for 5 cycles |
+| **Metric Source** | NVML `nvmlDeviceGetCurrentClocksThrottleReasons` (SW/HW thermal bits), falling back to `NVML_TEMPERATURE_THRESHOLD_SLOWDOWN` |
 | **Kernel Config** | BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=2, FP16 |
 | **Shared Memory** | ~64 KB/block |
 | **Rationale** | Fewer warps = fewer concurrent tensor cores = lower instantaneous power draw |
@@ -151,16 +151,20 @@ When multiple states are active simultaneously, the state machine uses this prio
 
 ### 3.1 Unified Telemetry Daemon (`daemon/`)
 
-**Language**: Rust (for memory safety and zero-cost abstractions)
+**Language**: C (libbpf for eBPF, direct NVML calls; chosen over Rust/aya to
+avoid the tracefs DAC limitation on tracepoint attach and to access all APIs
+directly)
 
 **Modules**:
-- `config.rs` -- TOML configuration, GPU tier detection
-- `filter.rs` -- EMA, Hysteresis, DwellTimer, FilterPipeline
-- `state_machine.rs` -- Priority state machine, metric evaluation
-- `shm.rs` -- POSIX shared memory writer (1-byte atomic writes)
-- `ebpf/cpu_monitor.rs` -- Reads `/proc` and `perf_event` counters
-- `gpu/nvml_monitor.rs` -- NVML temperature/clock/throttle queries
-- `gpu/cupti_monitor.rs` -- CUPTI PM Sampling for L2 hit rate, DRAM BW
+- `config.c` -- hand-written TOML parser, GPU tier detection
+- `filter.c` -- EMA, Hysteresis, DwellTimer, FilterPipeline
+- `state_machine.c` -- Priority state machine, metric evaluation
+- `shm.c` -- POSIX shared memory writer (1-byte atomic writes)
+- `ebpf_cpu_monitor.c` -- libbpf backend (perf-event LLC counters), reads
+  `/proc` counters (run queue, NUMA)
+- `perf_counter.c` -- raw `perf_event_open` fallback
+- `gpu.c` -- NVML temperature/clock/throttle queries, tier detection; CUPTI
+  PM Sampling is a stub (L2 hit rate, DRAM BW inactive)
 
 **Polling architecture**:
 - eBPF/CPU: 10ms interval (configurable)
@@ -172,8 +176,12 @@ When multiple states are active simultaneously, the state machine uses this prio
 **Language**: C, compiled with clang to BPF bytecode
 
 **Programs**:
-- `cpu_cache_monitor.c` -- Attaches to `perf_event` for LLC misses/references
-- `tp/sched/sched_switch` -- Counts context switches (proxy for run queue length)
+- `cpu_cache_monitor.c` -- Two `perf_event` programs (`handle_cache_ref`,
+  `handle_cache_miss`) attached to the LLC references/misses hardware counters
+
+Run-queue length is read from `/proc/stat` (`procs_running`) rather than
+measured in BPF, avoiding any kprobe/tracepoint attach and the tracefs
+permissions they need.
 
 **Data flow**: BPF maps (PERCPU_ARRAY) -> user-space daemon reads via `bpf_map_lookup_elem`
 
@@ -442,7 +450,7 @@ sudo apt install -y nvidia-cuda-toolkit nvidia-utils-535
 # Python environment
 python -m venv triton-env
 source triton-env/bin/activate
-pip install torch triton pynvml
+pip install torch triton nvidia-ml-py
 ```
 
 ### Build eBPF Programs
@@ -450,21 +458,24 @@ pip install torch triton pynvml
 ```bash
 cd ebpf/
 make
-make generate_skel
 ```
 
 ### Build Daemon
 
 ```bash
 cd daemon/
-cargo build --release
+make          # links the eBPF blob and produces daemon/ebpf-telem-daemon
+make test     # unit tests
 ```
 
 ### Run
 
 ```bash
-# Terminal 1: Start daemon
-sudo ./target/release/ebpf-telem-daemon --shm-path /dev/shm/ebpf-telem-state
+# One-time: grant capabilities (cleared on rebuild)
+sudo setcap cap_perfmon,cap_bpf=ep daemon/ebpf-telem-daemon
+
+# Terminal 1: Start daemon (unprivileged)
+./daemon/ebpf-telem-daemon --shm-path /dev/shm/ebpf-telem-state
 
 # Terminal 2: Start vLLM with adaptive attention
 python -m vllm.entrypoints.openai.api_server \

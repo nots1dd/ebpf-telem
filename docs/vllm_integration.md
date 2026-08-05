@@ -30,7 +30,7 @@ Output tensors back to vLLM
 
 1. **GPU**: NVIDIA GPU with compute capability >= 7.0 (Turing or newer)
 2. **CUDA**: CUDA toolkit installed
-3. **Python packages**: `torch`, `triton`, `pynvml`
+3. **Python packages**: `torch`, `triton`, `nvidia-ml-py`
 4. **The ebpf-telem project**: cloned and built
 
 ```bash
@@ -38,10 +38,12 @@ Output tensors back to vLLM
 cd /path/to/ebpf-telem
 python3 -m venv triton-env
 source triton-env/bin/activate
-pip install torch triton pynvml
+pip install torch triton nvidia-ml-py
 
 # Build the daemon (optional, for runtime state monitoring)
-cd daemon && cargo build --release && cd ..
+cd daemon && make && cd ..
+# Grant capabilities (cleared on rebuild)
+sudo setcap cap_perfmon,cap_bpf=ep daemon/ebpf-telem-daemon
 ```
 
 ## Step 1: Copy the Plugin Files
@@ -193,14 +195,15 @@ dispatcher falls back to the OPTIMISTIC state (always uses the largest
 kernel). With it, the kernel switches dynamically based on actual conditions.
 
 ```bash
-# Terminal 1: Start the daemon
-sudo /path/to/ebpf-telem/daemon/target/release/ebpf-telem-daemon \
+# Terminal 1: Start the daemon (unprivileged; binary carries file caps)
+/path/to/ebpf-telem/daemon/ebpf-telem-daemon \
     --shm-path /dev/shm/ebpf-telem-state \
     --gpu-index 0
 ```
 
-The daemon requires root for NVML access. It runs in the foreground and
-logs to stderr. Set `RUST_LOG=info` for informational output.
+The daemon runs unprivileged with file capabilities `cap_perfmon,cap_bpf=ep`.
+It runs in the foreground and logs to stderr. Set `EBPF_TELEM_LOG=debug` for
+verbose output.
 
 ## Step 5: Start vLLM
 
@@ -314,8 +317,8 @@ for name, cfg in configs.items():
 ```
 
 If the configs show BLOCK_M=128 or BLOCK_M=64 on a low-end GPU, the
-GPU detection is not working. Check that `torch.cuda` and `pynvml` are
-installed correctly.
+GPU detection is not working. Check that `torch.cuda` and `pynvml` (provided by
+`nvidia-ml-py`) are installed correctly.
 
 ### CUDA out of memory
 

@@ -14,7 +14,8 @@ check_tool() {
 
 check_tool clang "sudo apt install clang"
 check_tool bpftool "sudo apt install linux-tools-common linux-tools-$(uname -r)"
-check_tool cargo "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+check_tool make "sudo apt install make"
+check_tool cc "sudo apt install build-essential"
 
 echo "Checking libbpf..."
 if ! pkg-config --exists libbpf 2>/dev/null; then
@@ -31,13 +32,14 @@ echo "Setting up Python virtual environment..."
 python3 -m venv triton-env
 source triton-env/bin/activate
 pip install --upgrade pip
-pip install torch triton pynvml
+pip install torch triton nvidia-ml-py
 
 echo "Building eBPF programs..."
-cd ebpf && make && make generate_skel && cd ..
+cd ebpf && make && cd ..
 
 echo "Building daemon..."
-cd daemon && cargo build --release && cd ..
+cd daemon && make && cd ..
 
 echo "=== Setup complete ==="
-echo "Run: sudo ./daemon/target/release/ebpf-telem-daemon"
+echo "Run: sudo setcap cap_perfmon,cap_bpf=ep ./daemon/ebpf-telem-daemon"
+echo "Then: ./daemon/ebpf-telem-daemon --shm-path /dev/shm/ebpf-telem-state"

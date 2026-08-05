@@ -6,13 +6,14 @@ The eBPF component monitors CPU-level cache behavior to detect conditions where
 LLC (Last Level Cache) thrashing is degrading inference performance. It runs as
 kernel-space BPF programs attached to hardware performance counters.
 
-The daemon uses [aya](https://aya-rs.dev/) to load and attach eBPF programs at
-runtime. The eBPF ELF is embedded directly in the daemon binary via
-`include_bytes!`, so no separate deployment step is needed.
+The daemon uses [libbpf](https://github.com/libbpf/libbpf) to load and attach
+eBPF programs at runtime. The eBPF ELF is embedded directly in the daemon
+binary via `ld -r -b binary` (loaded with `bpf_object__open_mem`), so no
+separate deployment step is needed.
 
 ## Programs
 
-The eBPF source is in `ebpf/cpu_cache_monitor.c` and contains three programs:
+The eBPF source is in `ebpf/cpu_cache_monitor.c` and contains two programs:
 
 ### `handle_cache_ref` (perf_event)
 
@@ -24,19 +25,18 @@ Attached to the LLC cache reference hardware counter (`HwCacheEvent::Ll`,
 
 Attached to the LLC cache miss hardware counter (`HwCacheEvent::Ll`,
 `HwCacheOp::Read`, `HwCacheResult::Miss`) on every CPU. Increments the
-`cache_misses` field in the per-CPU `cpu_counters` map.
+`cache_misses` field in the per-CPU `cpu_counters` map. References includes
+misses, so the miss rate is `cache_misses / cache_refs`.
 
-### `handle_sched_switch` (tracepoint)
-
-Attached to `sched:sched_switch`. Increments the `sched_switches` field in the
-per-CPU `cpu_counters` map on every context switch, serving as a proxy for run
-queue pressure.
+> Run-queue pressure is intentionally **not** measured in BPF: the daemon reads
+> `procs_running` from `/proc/stat` directly (see `ebpf_cpu_monitor.c`), which
+> avoids any kprobe/tracepoint attach and the tracefs permissions they require.
 
 ## BPF Maps
 
-| Map Name       | Type             | Entries | Value Struct                        |
-|----------------|------------------|---------|-------------------------------------|
-| `cpu_counters` | `PERCPU_ARRAY`   | 1       | `{ cache_refs, cache_misses, sched_switches }` |
+| Map Name       | Type             | Entries | Value Struct                |
+|----------------|------------------|---------|-----------------------------|
+| `cpu_counters` | `PERCPU_ARRAY`   | 1       | `{ cache_refs, cache_misses }` |
 
 The map uses `PERCPU_ARRAY` for lockless per-CPU access, avoiding contention on
 multi-core systems. The daemon reads the map and sums across all CPUs to get
@@ -48,32 +48,29 @@ aggregate counters.
 struct cpu_counters {
     __u64 cache_refs;
     __u64 cache_misses;
-    __u64 sched_switches;
 };
 ```
 
-The Rust side mirrors this with a `#[repr(C)]` struct that implements `aya::Pod`.
+The daemon reads this map via libbpf and sums the per-CPU values.
 
 ## Attachment Flow
 
-On startup, the daemon's `CpuMonitor`:
+On startup, the daemon's `CpuMonitor` (`daemon/src/ebpf_cpu_monitor.c`):
 
-1. Loads the eBPF ELF from embedded bytes via `aya::Ebpf::load()`
-2. Iterates programs by name, downcasts to `PerfEvent` or `TracePoint`
-3. Calls `load()` on each program to JIT-compile it
-4. For `handle_cache_ref` and `handle_cache_miss`: calls `attach()` with
-   `PerfEventScope::AllProcessesOneCpu { cpu }` for each CPU core
-5. For `handle_sched_switch`: calls `attach("sched", "sched_switch")`
-6. Creates a `PerCpuArray<CpuCounters>` from the `cpu_counters` map
+1. Loads the eBPF ELF from embedded bytes via `bpf_object__open_mem`
+2. Loads the object (`bpf_object__load`), which verifies/JIT-compiles the programs
+3. Attaches `handle_cache_ref` to the LLC reference counter and `handle_cache_miss`
+   to the LLC miss counter on each CPU via `perf_event_open()`
+4. Reads the `cpu_counters` map with `bpf_map__lookup_elem`
 
 ### Fallback Mode
 
-If eBPF loading fails (e.g., running without root on a system with
-`unprivileged_bpf_disabled=2`), the daemon falls back to reading perf counters
-from sysfs:
+If eBPF loading fails (e.g., running without capabilities), the daemon falls
+back to raw `perf_event_open(2)` counters for `cache-references` and
+`cache-misses` (`daemon/src/perf_counter.c`):
 
-- `/sys/bus/event_source/devices/cpu/events/cache-references`
-- `/sys/bus/event_source/devices/cpu/events/cache-misses`
+- Same delta-based LLC miss rate calculation
+- Requires only `cap_perfmon` (no BPF loading)
 
 This provides the same LLC miss rate data with slightly higher overhead. The
 fallback is automatic and logged at WARN level.
@@ -93,14 +90,15 @@ cd ebpf/
 make                    # Compiles to cpu_cache_monitor.o
 ```
 
-The eBPF ELF is embedded in the daemon binary via `include_bytes!`, so it must
-be compiled before `cargo build` in the daemon directory.
+The eBPF ELF is embedded in the daemon binary as a binary blob via
+`ld -r -b binary` and loaded with `bpf_object__open_mem`, so it must be
+compiled before `make` in the daemon directory.
 
 ### Build Daemon
 
 ```bash
 cd daemon/
-cargo build --release
+make
 ```
 
 ## Data Flow
@@ -118,8 +116,26 @@ cargo build --release
                                                      +----------------+
 ```
 
-With eBPF attached (root), the daemon reads BPF maps directly for lowest
-overhead. Without root, it falls back to reading sysfs perf event values.
+With eBPF attached (with `cap_bpf`/`cap_perfmon`), the daemon reads BPF maps
+directly for lowest overhead. Without capabilities, it falls back to raw perf
+event counters.
+
+## Capabilities
+
+Attaching the two perf-event programs needs only two file capabilities on the
+daemon binary — no root and no tracefs access:
+
+```bash
+sudo setcap cap_perfmon,cap_bpf=ep daemon/ebpf-telem-daemon
+```
+
+- `cap_bpf` — load the BPF object (`bpf_object__load`)
+- `cap_perfmon` — `perf_event_open(2)` for cpu-wide LLC hardware counters
+
+The BPF programs are `SEC("perf_event")` programs attached to already-open perf
+event fds, so nothing in the attach path reads tracefs
+(`/sys/kernel/tracing`). Re-apply the capability after rebuilding the daemon;
+`make` produces a new binary and drops file capabilities.
 
 ## Overhead
 
@@ -129,14 +145,13 @@ eBPF-based monitoring has negligible overhead:
 - **Event-driven**: Only fires on actual cache events
 - **Measured overhead**: < 0.1% of CPU time
 
-The sysfs fallback has slightly higher overhead due to file I/O on each poll
-cycle.
+The perf-counter fallback has slightly higher overhead due to per-poll
+`perf_event_open` reads.
 
 ## Dependencies
 
-The daemon uses the `aya` crate (v0.14) for eBPF loading and map access. This
-is a pure-Rust eBPF framework that does not require `libbpf` at runtime --
-only for compiling the eBPF C program with clang.
+The daemon links against `libbpf` at runtime. `clang`/`llvm` are needed only to
+compile the eBPF C program with the kernel headers.
 
 ## Future Work
 

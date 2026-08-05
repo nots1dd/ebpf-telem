@@ -21,6 +21,3 @@ gpu_l2_thrashed_exit_pct = 50.0
 vram_saturated_enter_pct = 85.0
 vram_saturated_exit_pct = 60.0
 
-# Thermal: enter when clock drops below 85% of max, exit at 95%
-thermal_clock_drop_pct = 85.0
-thermal_clock_recovery_pct = 95.0

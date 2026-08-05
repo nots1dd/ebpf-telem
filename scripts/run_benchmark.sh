@@ -19,14 +19,14 @@ echo "Metrics: $METRICS_DIR"
 
 # Start daemon in background
 echo "Starting telemetry daemon..."
-DAEMON="${PROJECT_DIR}/daemon/target/release/ebpf-telem-daemon"
+DAEMON="${PROJECT_DIR}/daemon/ebpf-telem-daemon"
 if [ -x "$DAEMON" ]; then
-    sudo "$DAEMON" --shm-path /dev/shm/ebpf-telem-state &
+    "$DAEMON" --shm-path /dev/shm/ebpf-telem-state &
     DAEMON_PID=$!
     echo "Daemon PID: $DAEMON_PID"
     sleep 2
 else
-    echo "WARNING: Daemon not built. Run 'cd daemon && cargo build --release' first."
+    echo "WARNING: Daemon not built. Run 'cd daemon && make' first."
     DAEMON_PID=""
 fi
 
@@ -39,7 +39,7 @@ python -m benchmarks.run_all --output "$RESULTS_FILE" --num-iterations 200
 # Cleanup
 if [ -n "$DAEMON_PID" ]; then
     echo "Stopping daemon (PID $DAEMON_PID)..."
-    sudo kill "$DAEMON_PID" 2>/dev/null || true
+    kill "$DAEMON_PID" 2>/dev/null || true
 fi
 
 echo "=== Benchmark complete ==="
