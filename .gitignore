@@ -8,3 +8,4 @@ daemon/tests/test_state_machine
 results/
 llama.cpp/
 *.gguf
+*.log
