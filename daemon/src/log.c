@@ -15,10 +15,6 @@ void log_init(void)
   const char* e = getenv("EBPF_TELEM_LOG");
   if (e == NULL)
   {
-    e = getenv("RUST_LOG");
-  }
-  if (e == NULL)
-  {
     return;
   }
   if (strstr(e, "debug") != NULL)
