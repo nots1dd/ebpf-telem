@@ -1,16 +1,63 @@
 # Benchmark Suite
 
-## Overview
+There are two benchmark suites:
 
-The benchmark suite measures the performance impact of adaptive kernel dispatch
-under various hardware noise conditions. It compares running each kernel variant
-individually (per-kernel sweep) against the adaptive dispatch mode that switches
-kernels based on simulated hardware state.
+1. **llama.cpp suite** (`benchmarks/llama_cpp_runner.py`) -- drives a real
+   `llama-server` through `LlamaCppController` under the same noise scenarios.
+   This is the current runtime and the suite that matters. See
+   [llama.cpp Benchmark Runner](#llama.cpp-benchmark-runner) below.
+2. **Legacy Triton suite** (`benchmarks/run_all.py`) -- benchmarks the raw
+   FlashAttention kernel portfolio from the old vLLM integration. Retained for
+   historical comparison; not on the runtime path.
+
+## llama.cpp Benchmark Runner
+
+Drives real token generation through `llama-server` while the controller
+applies per-state profiles:
+
+```bash
+# 1. Build llama.cpp (CPU-only is fine)
+bash scripts/setup_llama_cpp.sh
+
+# 2. Run the suite (optionally with the daemon live)
+bash scripts/run_llama_cpp_benchmark.sh /path/to/llama-server /path/to/model.gguf
+# or directly:
+python -m benchmarks.llama_cpp_runner \
+    --server /path/to/llama-server \
+    --model /path/to/model.gguf \
+    --output results_llamacpp.json
+```
+
+Modes per scenario (`baseline`, `cache_thrash`, `vram_saturation`,
+`thermal_stress`):
+
+1. **Per-profile sweep** -- each of the five `LlamaCppProfile`s is applied and
+   measured under the scenario's noise.
+2. **Static baseline** -- the OPTIMISTIC profile applied unconditionally.
+3. **Adaptive** -- the controller reacts to SHM state transitions (simulated
+   with `ShmWriter`, exactly what the daemon does live) and restarts the
+   server with the matching profile.
+
+Metrics per run: request latency (P50/P90/P99/mean) and generation tokens/sec
+from llama-server's `timings` object.
+
+The suite is stdlib-only and does not need torch; the torch-dependent noise
+scenarios are skipped on machines without it, so it runs on CPU-only /
+constrained systems.
+
+## Legacy Triton Suite
+
+### Overview
+
+The legacy Triton benchmark suite measures the performance impact of the old
+kernel dispatch under the same hardware noise conditions. It compares running
+each kernel variant individually (per-kernel sweep) against the adaptive
+dispatch mode that switches kernels based on simulated hardware state.
 
 Configs are computed from GPU properties at startup via `gpu_config.py`, so the
 benchmarks automatically use GPU-appropriate tile sizes.
 
-## Components
+### Components
 
 ### Benchmark Harness (`benchmarks/harness.py`)
 

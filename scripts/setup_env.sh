@@ -40,6 +40,23 @@ cd ebpf && make && cd ..
 echo "Building daemon..."
 cd daemon && make && cd ..
 
+echo ""
+echo "=== Building llama.cpp (adaptive inference runtime) ==="
+echo "llama.cpp replaces vLLM as the inference runtime. Its llama-server binary"
+echo "is required by the controller and the llama.cpp benchmark suite."
+if command -v cmake &>/dev/null; then
+    echo "Run: bash scripts/setup_llama_cpp.sh"
+    echo "     (set --model-url <gguf-url> to also download a model)"
+else
+    echo "cmake not found. Install it (sudo apt install cmake git curl), then run:"
+    echo "  bash scripts/setup_llama_cpp.sh"
+fi
+
+echo ""
 echo "=== Setup complete ==="
 echo "Run: sudo setcap cap_perfmon,cap_bpf=ep ./daemon/ebpf-telem-daemon"
 echo "Then: ./daemon/ebpf-telem-daemon --shm-path /dev/shm/ebpf-telem-state"
+echo ""
+echo "The triton-env (torch/triton) above is only needed for the LEGACY Triton"
+echo "kernel benchmarks (benchmarks/run_all.py). The llama.cpp path is pure"
+echo "Python stdlib + the llama-server binary and runs on constrained systems."

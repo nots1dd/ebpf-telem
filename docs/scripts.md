@@ -24,9 +24,39 @@ Performs:
 7. Builds the daemon: `cd daemon && make`
 8. Prints the `setcap` command needed to grant the daemon capabilities
 
-### `run_benchmark.sh`
+### `setup_llama_cpp.sh`
 
-Runs the full benchmark suite with the daemon:
+Builds llama.cpp (`llama-server`) for the adaptive inference runtime -- the
+replacement for vLLM:
+
+```bash
+bash scripts/setup_llama_cpp.sh [--model-url <gguf-url>]
+```
+
+Performs:
+1. Clones `ggml-org/llama.cpp` (or reuses `$LLAMA_CPP_DIR` if set)
+2. Builds with CMake; enables CUDA if `nvcc` is present, otherwise builds
+   CPU-only (which is the point -- llama.cpp runs on constrained systems)
+3. Optionally downloads a GGUF model with `--model-url`
+4. Prints the path to `llama-server` and a smoke-test command
+
+### `run_llama_cpp_benchmark.sh`
+
+Runs the llama.cpp adaptive benchmark suite with the daemon:
+
+```bash
+bash scripts/run_llama_cpp_benchmark.sh /path/to/llama-server /path/to/model.gguf
+```
+
+Performs:
+1. Starts the daemon (writes the live SHM state byte)
+2. Runs `benchmarks/llama_cpp_runner.py` against the given server/model
+3. Stops the daemon
+4. Prints the path to results
+
+### `run_benchmark.sh` (legacy Triton suite)
+
+Runs the old Triton kernel benchmark suite with the daemon:
 
 ```bash
 bash scripts/run_benchmark.sh
@@ -81,6 +111,22 @@ triton-env/bin/python -m pip install tabulate
 
 ## Running the Full Workflow
 
+### llama.cpp (current runtime)
+
+```bash
+# 1. Build llama.cpp (one-time)
+bash scripts/setup_llama_cpp.sh --model-url <gguf-url>
+
+# 2. Build the daemon
+cd daemon && make && cd ..
+sudo setcap cap_perfmon,cap_bpf=ep daemon/ebpf-telem-daemon
+
+# 3. Run the llama.cpp benchmark suite
+bash scripts/run_llama_cpp_benchmark.sh llama.cpp/build/bin/llama-server /path/to/model.gguf
+```
+
+### Legacy Triton suite (reference)
+
 ```bash
 # 1. Setup environment (one-time)
 bash scripts/setup_env.sh
@@ -92,7 +138,7 @@ bash scripts/run_benchmark.sh
 triton-env/bin/python scripts/analyze_results.py results/benchmark_*.json
 ```
 
-## Manual Benchmark Execution
+## Manual Benchmark Execution (legacy Triton suite)
 
 For more control over benchmark parameters:
 

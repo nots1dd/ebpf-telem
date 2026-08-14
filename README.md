@@ -1,8 +1,14 @@
 # ebpf-telem
 
 eBPF + NVML telemetry daemon that observes CPU and GPU pressure and exposes a
-single hardware-state byte over shared memory, so a Triton/vLLM workload can
-pick a kernel tuned for the current bottleneck.
+single hardware-state byte over shared memory, so a **llama.cpp** inference
+runtime can adapt to the current bottleneck.
+
+The runtime was previously vLLM with a custom Triton FlashAttention kernel
+portfolio. It is now llama.cpp -- a lightweight C/C++ runtime that runs on
+constrained systems (CPU-only, Apple Silicon, AMD, small/old NVIDIA GPUs) that
+vLLM cannot. The daemon is unchanged; only the consumer moved. See
+`docs/vllm_vs_llamacpp.md` for the full structural comparison.
 
 > **Status — read this first.** This is a research scaffold, not production
 > software. The codebase started as a rushed prototype and parts of it are
@@ -10,8 +16,8 @@ pick a kernel tuned for the current bottleneck.
 > `docs/` was largely written by an AI and is a *guide to intent*, not a
 > guarantee of behavior — verify before trusting. The current state works on a
 > single NVIDIA GPU (developed against a GTX 1650 / Turing) and has passed its
-> unit tests and benchmark suite, but the adaptive kernel decision has NOT been
-> proven to beat a fixed kernel yet.
+> unit tests and benchmark suite, but the adaptive **llama.cpp** profile
+> switching has NOT been proven to beat a fixed profile yet.
 
 ## What it does today
 
@@ -36,10 +42,13 @@ pick a kernel tuned for the current bottleneck.
 
 - **SHM protocol** — 1 byte written to `/dev/shm/ebpf-telem-state`
   (`lseek` + `write` + `fsync`), read via `mmap` by consumers.
-- **Consumers** — a Triton FlashAttention kernel portfolio (one kernel per
-  state) with GPU-aware config math in `triton_kernels/gpu_config.py`, a vLLM
-  dispatcher plugin (`vllm_plugin/`), and a benchmark suite
-  (`benchmarks/run_all.py` + `scripts/analyze_results.py`).
+- **Consumer** — `llama_cpp_plugin/` maps each state to a `llama-server`
+  argument profile (offload depth, CPU threads, flash-attn, KV cache type,
+  batch size, priority) and restarts the server with the matching profile on a
+  state change. Python standard library only; no torch, no triton.
+- **Legacy Triton portfolio** (`triton_kernels/`) — the five FlashAttention
+  kernels from the old vLLM integration, retained for reference and for the
+  legacy benchmark suite. Not on the runtime path.
 - **Tests** — 14 C unit tests covering the filter pipeline and state machine.
 
 ## Layout
@@ -51,11 +60,12 @@ daemon/                   C daemon (embeds the BPF blob as ebpf_prog_blob.o)
   src/                    main, config, filter, state_machine, gpu, perf_counter,
                           ebpf_cpu_monitor, shm
   tests/                  C unit tests
-triton_kernels/           FlashAttention kernels + gpu_config.py
-vllm_plugin/              shm_reader.py + dispatcher
-benchmarks/               run_all.py
-scripts/                  setup/run/analyze helpers (analyze_results.py)
-docs/                     design + component docs
+llama_cpp_plugin/         SHM reader/writer + state→profile map + controller +
+                          llama-server HTTP client (the adaptive consumer)
+triton_kernels/           LEGACY FlashAttention kernels + gpu_config.py (reference)
+benchmarks/               llama_cpp_runner.py (current) + run_all.py (legacy Triton)
+scripts/                  setup/run/analyze helpers
+docs/                     design + component docs + vLLM→llama.cpp comparison
 ```
 
 ## Prerequisites
@@ -67,7 +77,10 @@ docs/                     design + component docs
 - NVML headers — the daemon build defaults to
   `/opt/cuda/targets/x86_64-linux/include` (`NVML_CFLAGS`/`NVML_LIBS` in
   `daemon/Makefile`)
-- Python: a venv with `torch`, `triton`, `nvidia-ml-py` for kernels/benchmarks
+- **llama.cpp** (`llama-server`) + a GGUF model — build with
+  `scripts/setup_llama_cpp.sh`; CPU-only builds are fine
+- Python >= 3.11 (stdlib only) for the llama.cpp controller. The legacy Triton
+  suite additionally needs a venv with `torch`, `triton`, `nvidia-ml-py`
   (`scripts/setup_env.sh` bootstraps one)
 
 ## Build
@@ -76,6 +89,8 @@ docs/                     design + component docs
 make          # builds ebpf/ then daemon/ (embeds the BPF object)
 make test     # builds + runs the 14 C unit tests
 make clean
+
+bash scripts/setup_llama_cpp.sh   # builds llama.cpp (inference runtime)
 ```
 
 The daemon build requires privileges-adjacent tooling only at *runtime* — it
@@ -110,17 +125,44 @@ the fallback is chosen at startup.
 
 **Config.** `config.toml` tunes poll intervals, EMA alpha, enter/exit dwell
 cycles, and the CPU-cache/L2/VRAM thresholds. L2 and VRAM thresholds are
-currently inert (see limitations).
+currently inert (see limitations). Raise the dwell cycles if the llama.cpp
+controller churns (each state change costs a model reload).
 
-## Consumers
+## Inference runtime (llama.cpp)
 
-```sh
-triton-env/bin/python -m benchmarks.run_all --output results.json
-triton-env/bin/python scripts/analyze_results.py results.json
+Start the daemon as above, then run the adaptive controller — as a foreground
+process or embedded in your service:
+
+```python
+import threading
+from llama_cpp_plugin import LlamaCppController
+
+controller = LlamaCppController(
+    server_binary="llama.cpp/build/bin/llama-server",
+    model_path="/path/to/model.gguf",
+    shm_path="/dev/shm/ebpf-telem-state",
+    port=8080,
+)
+stop = threading.Event()
+threading.Thread(target=controller.run, args=(stop,), daemon=True).start()
+
+# Clients talk to http://127.0.0.1:8080 (OpenAI-compatible). The controller
+# restarts llama-server with the matching profile whenever the state changes.
+
+stop.set()
+controller.shutdown()
 ```
 
-`vllm_plugin/dispatcher.py` maps the SHM byte to a kernel in `triton_kernels/`
-and falls back to the optimistic kernel when the daemon isn't running.
+`llama_cpp_plugin/profiles.py` holds the state → profile table (full GPU
+offload + flash-attn for `OPTIMISTIC`, half the CPU threads for
+`CPU_CACHE_STARVED`, mostly-CPU offload for `GPU_THERMAL_THROTTLED`, ...). It
+is heuristic and tunable via a TOML file. See `docs/llama_cpp_integration.md`.
+
+Benchmark the adaptive behavior:
+
+```sh
+bash scripts/run_llama_cpp_benchmark.sh llama.cpp/build/bin/llama-server /path/to/model.gguf
+```
 
 ## GPU tiers
 
@@ -133,10 +175,8 @@ and falls back to the optimistic kernel when the daemon isn't running.
 | `Legacy` | anything else / `UNKNOWN` | conservative |
 
 On `Legacy` the state machine never engages the L2/VRAM states regardless of
-stubs. The kernel config math in `gpu_config.py` is separate and GPU-aware: it
-probes shared mem per SM, SM count, L2 size, and memory bus width directly and
-derives `BLOCK_M`/`BLOCK_N`/`num_warps`/`num_stages` from those physical
-resources instead of a hardcoded tier table.
+stubs. (The legacy Triton config math in `triton_kernels/gpu_config.py` is
+separate and GPU-aware, but only relevant to the old kernel suite.)
 
 ## Current limitations
 
@@ -144,6 +184,10 @@ resources instead of a hardcoded tier table.
   measured, so `GPU_L2_THRASHED` and `VRAM_SATURATED` can never activate on any
   GPU. The daemon currently decides between `OPTIMISTIC`,
   `CPU_CACHE_STARVED`, and `GPU_THERMAL_THROTTLED` only.
+- **llama.cpp adaptation is coarse and unproven.** A state change restarts
+  `llama-server` (~1-3s model reload, no requests served meanwhile). The
+  default profiles in `llama_cpp_plugin/profiles.py` are heuristic guesses and
+  have not been benchmarked against an "always optimistic" baseline.
 - **Single GPU.** One device (index 0 by default); no multi-GPU or MIG
   awareness.
 - **Thermal-only GPU decisions.** No power-cap / voltage-based throttling
@@ -152,15 +196,16 @@ resources instead of a hardcoded tier table.
   attach to plain perf-event hardware counters, so there is no kprobe or
   tracepoint and nothing kernel-version-fragile; without capabilities the
   daemon silently degrades to the perf-counter backend.
-- **Adaptive win unproven.** On the GTX 1650 the benchmark shows the
-  "optimistic" kernel is not always the fastest, and the measured P50s are
-  poor. The scaffolding works; the per-state kernel tuning is not yet a win.
-- **Config heuristics are heuristic.** `gpu_config.py` derives tile sizes from
-  SM/shared-mem/L2 numbers but has not been validated on more than one GPU.
-- **NVML bindings.** Python uses the `pynvml` module provided by the maintained
-  `nvidia-ml-py` package. Install `nvidia-ml-py`, never the deprecated `pynvml`
-  PyPI package — they collide on the `pynvml` module name and the old package
-  emits a FutureWarning on import.
+- **Legacy Triton win unproven.** On the GTX 1650 the legacy benchmark showed
+  the "optimistic" kernel is not always the fastest, and the measured P50s are
+  poor. The llama.cpp profile-switching hypothesis is similarly unvalidated.
+- **Config heuristics are heuristic.** Both `gpu_config.py` (legacy Triton
+  tile math) and `profiles.py` (llama.cpp args) derive settings from hardware
+  numbers but have not been validated on more than one GPU.
+- **NVML bindings.** The legacy Triton path uses the `pynvml` module provided
+  by the maintained `nvidia-ml-py` package. Install `nvidia-ml-py`, never the
+  deprecated `pynvml` PyPI package — they collide on the `pynvml` module name
+  and the old package emits a FutureWarning on import.
 
 ## NVIDIA API problems (NVML)
 
@@ -204,9 +249,9 @@ system. Concretely:
 
 - The **CPU/eBPF half is vendor-neutral** — LLC miss, run queue, NUMA faults,
   the state machine, filter pipeline, and SHM protocol would work unchanged.
-- **Triton kernels**: torch+Triton run on ROCm (amdgpu), and the
-  physical-resource config math would still compute configs, but it has only
-  been exercised on NVIDIA hardware.
+- **llama.cpp itself is AMD-friendly** (ROCm, and it runs CPU-only), so the
+  consumer side of this repo would work on AMD today; the blocker is the
+  daemon's GPU sensing.
 - **What an AMD port needs** (driver-specific, in `gpu.c`):
   1. Abstract the GPU monitor behind an interface (clocks, temperature,
      thermal-throttle signal, memory bandwidth, L2 counters).
@@ -216,7 +261,7 @@ system. Concretely:
      `amd-smi` perf counters) for L2/DRAM.
   4. Replace `nvmlDeviceGetArchitecture` tiering with a PCI-ID/marketing-name
      lookup — AMD has no equivalent generation enum.
-- The remaining half-dozen modules and both consumers would not need to change.
+- The remaining modules and both consumers would not need to change.
 
 ## How it fares on modern GPUs
 
@@ -230,17 +275,16 @@ system. Concretely:
   is a stub the two states that matter most there (`GPU_L2_THRASHED`,
   `VRAM_SATURATED`) never fire. On a modern datacenter card the daemon can only
   ever emit `CPU_CACHE_STARVED` and `GPU_THERMAL_THROTTLED` today.
+- **The runtime choice favors small, not big.** llama.cpp was chosen precisely
+  because the target is constrained systems (CPU-only, small VRAM). On big
+  datacenter GPUs a production-grade serving runtime like vLLM would usually
+  out-perform llama.cpp; the adaptive profile mechanism here is a research
+  scaffold, not a claim that llama.cpp replaces vLLM at scale.
 - **`nvmlDeviceGetTemperatureV` and `getCurrentClocksThrottleReasons` remain on
   the deprecation treadmill**; a future driver may remove the latter entirely,
   which would require re-adding thermal detection via the (also deprecated)
   slowdown-threshold fallback or a then-current replacement.
-- **The tier model itself is the acknowledged weak point.** GPUs no longer fit
-  neat generation tiers — a datacenter card and a consumer card differ more
-  within "modern" than generations differ across it. The codebase is already
-  migrating toward direct physical-resource probing (`gpu_config.py`), which is
-  the direction that scales to Hopper/Blackwell/Instinct; the daemon's NVML
-  side should follow (query real SM count / shared-mem / L2 instead of a tier).
-- In short: the **orchestration** (state machine, filtering, SHM, kernel
+- In short: the **orchestration** (state machine, filtering, SHM, profile
   dispatch) is hardware-agnostic and will age fine; the **sensing** is the
   bottleneck on modern GPUs — NVML deprecations on the NVIDIA side, no AMD
   backend, and a stubbed CUPTI/ROCm counter layer.

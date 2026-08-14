@@ -1,4 +1,11 @@
-# Triton Kernel Portfolio
+# Triton Kernel Portfolio  [LEGACY / reference]
+
+> **Status:** this portfolio powered the original vLLM integration. The
+> inference runtime is now llama.cpp (`llama_cpp_plugin/`), which uses its own
+> compiled-in kernels, so the Triton portfolio is **no longer on the runtime
+> path**. It is kept as reference material for the kernel-swap research and as
+> the target of the legacy benchmark suite (`benchmarks/run_all.py`). See
+> `docs/vllm_vs_llamacpp.md` for why the migration happened.
 
 ## Overview
 
@@ -138,12 +145,15 @@ kernel entry points at dispatch time.
 
 ### SHM Integration
 
-`KernelPortfolio.get_current_state()` reads the hardware state directly from
-shared memory via mmap. This allows standalone use outside of vLLM:
+> **Removed.** `KernelPortfolio` previously read the hardware state directly
+> from shared memory (`get_current_state()`). With the move to llama.cpp the
+> SHM reader lives in `llama_cpp_plugin/shm_reader.py` and the portfolio no
+> longer touches shared memory. `dispatch(state=...)` now requires an explicit
+> state.
 
 ```python
 portfolio = build_dynamic_portfolio()
-output = portfolio.dispatch(Q=Q, K=K, V=V)  # reads SHM automatically
+output = portfolio.dispatch(state=HardwareState.OPTIMISTIC, Q=Q, K=K, V=V)
 ```
 
 ### Convenience Function
@@ -176,11 +186,14 @@ matching standard FlashAttention mixed-precision practice.
 
 ## Adaptation Logic
 
-In production (via vLLM dispatcher):
-- The daemon writes state to SHM every 10ms
-- The dispatcher reads SHM at each Transformer layer boundary
-- If state changed, the next layer uses the new kernel variant
-- Kernel swap overhead is negligible (no recompilation, just different JIT code)
+> Historical. Under the old vLLM integration:
+> - The daemon wrote state to SHM every 10ms
+> - The dispatcher read SHM at each Transformer layer boundary
+> - If state changed, the next layer used the new kernel variant
+> - Kernel swap overhead was negligible (no recompilation, just different JIT code)
+>
+> That mechanism no longer exists: llama.cpp cannot hot-swap kernels per layer,
+> so `llama_cpp_plugin/` adapts at the engine level instead.
 
 In benchmarks:
 - The benchmark harness directly calls `get_kernel_for_state()` with a forced state

@@ -1,8 +1,10 @@
 """
-Shared Memory Reader for hardware state atom.
+Shared Memory Reader for the hardware state atom.
 
 Maps the 1-byte shared memory file written by the Telemetry Daemon
-and reads the current HardwareState atom.
+and reads the current HardwareState atom. This module is runtime-agnostic:
+the same reader is used by the llama.cpp controller, the benchmarks, and
+any other consumer of the daemon's state byte.
 """
 
 import mmap

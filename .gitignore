@@ -6,3 +6,5 @@ daemon/ebpf-telem-daemon
 daemon/tests/test_filter
 daemon/tests/test_state_machine
 results/
+llama.cpp/
+*.gguf

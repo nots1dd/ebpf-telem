@@ -2,10 +2,14 @@
 
 ## Overview
 
-This project implements an adaptive LLM inference framework that dynamically hot-swaps
-pre-compiled Triton FlashAttention kernels based on real-time hardware telemetry. Instead
-of using a single "optimal" kernel, it maintains a portfolio of kernels, each tuned for
-a different hardware condition, and switches between them at runtime.
+This project implements an adaptive LLM inference framework that adjusts the
+inference engine to the current hardware condition based on real-time
+telemetry. It originally hot-swapped Triton FlashAttention kernels per
+Transformer layer for a vLLM workload; the runtime has since moved to
+**llama.cpp**, whose kernels are compiled into the binary, so adaptation now
+happens at the *engine-configuration* level: the consumer restarts
+`llama-server` with a profile of startup arguments matched to the hardware
+state (see `docs/vllm_vs_llamacpp.md` for the full migration story).
 
 The system has four major components:
 
@@ -14,10 +18,12 @@ The system has four major components:
 2. **eBPF Programs** (C) -- two kernel-space programs attached to perf events
    for LLC reference/miss counting. Run-queue length is read from `/proc/stat`,
    not measured in BPF.
-3. **Triton Kernel Portfolio** (Python/Triton) -- five pre-compiled FlashAttention variants,
-   each with GPU-aware tile sizes and warp/stage configurations computed at startup.
-4. **vLLM Plugin** (Python) -- reads the state atom from shared memory at Transformer
-   layer boundaries and dispatches to the appropriate kernel.
+3. **llama.cpp Controller** (Python) -- reads the state atom from shared
+   memory and restarts `llama-server` with the argument profile for the active
+   state (`llama_cpp_plugin/`).
+4. **Triton Kernel Portfolio** (Python/Triton, **legacy**) -- five FlashAttention
+   variants from the old vLLM integration. Kept as reference; no longer on the
+   runtime path.
 
 ## Data Flow
 
@@ -43,44 +49,48 @@ The system has four major components:
                           |
                           v
  +-----------------------------------------------------+
- |        vLLM Adaptive Dispatcher (Python)             |
- |  Reads state atom at each Transformer layer boundary |
- |  Dispatches to the matching kernel from the portfolio |
+ |        llama.cpp Controller (Python)                |
+ |  Reads state atom, maps to a llama-server profile   |
+ |  Restarts llama-server with the profile's args on   |
+ |  state change (engine knobs are startup-only)       |
  +------------------------+----------------------------+
                           |
                           v
  +-----------------------------------------------------+
- |        Triton Kernel Portfolio                       |
- |  Configs computed from GPU properties at startup:    |
- |  [0] Optimistic:        largest tiles that fit       |
- |  [1] CPU Cache Starved: small tiles, minimal warps   |
- |  [2] GPU L2 Thrashed:   tiny tiles, bypass L2        |
- |  [3] VRAM Saturated:    large tiles, max BW ratio    |
- |  [4] Thermal Throttled: minimal tiles, low power     |
+ |        llama-server (llama.cpp)                     |
+ |  GGUF model, compiled-in ggml kernels               |
+ |  Profile controls: --n-gpu-layers, --threads,       |
+ |  --flash-attn, --kv-cache-type, batch, priority     |
+ |  OpenAI-compatible API on a fixed host/port         |
  +-----------------------------------------------------+
 ```
 
 ## Hardware States
 
-The daemon classifies the current hardware condition into one of five states:
+The daemon classifies the current hardware condition into one of five states.
+The **Engine Strategy** column is the llama.cpp profile applied on that state
+(`llama_cpp_plugin/profiles.py`); the old vLLM/Triton strategies are described
+in `docs/vllm_vs_llamacpp.md`.
 
-| Value | State                | Trigger                                      | Kernel Strategy         |
-|-------|----------------------|----------------------------------------------|------------------------|
-| 0     | Optimistic           | All metrics healthy                          | Largest tiles that fit GPU |
-| 1     | CPU Cache Starved    | LLC miss rate > 35% (EMA) for 30ms          | Smaller tiles, fewer warps |
-| 2     | GPU L2 Thrashed      | L2 hit rate < 20% (EMA) for 150ms *(stub — never fires)* | Tiny tiles, bypass L2 |
-| 3     | VRAM Saturated       | Memory BW > 85% of max for 150ms *(stub — never fires)* | Large tiles, high compute/BW ratio |
-| 4     | GPU Thermal Throttled| NVML thermal slowdown flag for 30ms        | Minimal tiles, low power draw |
+| Value | State                | Trigger                                      | Engine Strategy (llama.cpp profile) |
+|-------|----------------------|----------------------------------------------|--------------------------------------|
+| 0     | Optimistic           | All metrics healthy                          | Full GPU offload, flash-attn on, all cores |
+| 1     | CPU Cache Starved    | LLC miss rate > 35% (EMA) for 30ms          | Half CPU threads, keep full offload |
+| 2     | GPU L2 Thrashed      | L2 hit rate < 20% (EMA) for 150ms *(stub — never fires)* | Quantized KV cache, flash-attn on |
+| 3     | VRAM Saturated       | Memory BW > 85% of max for 150ms *(stub — never fires)* | Halved offload, quantized KV, small ubatch |
+| 4     | GPU Thermal Throttled| NVML thermal slowdown flag for 30ms        | Mostly-CPU offload, quarter threads, low priority |
 
 When multiple conditions are active, priority order is:
 **Thermal > VRAM > L2 > CPU Cache > Optimistic**
 
-## GPU-Aware Kernel Configs
+## Legacy Triton Kernel Configs (reference)
 
-Kernel configs are **not hardcoded**. They are computed from the GPU's actual hardware
-properties at startup via `triton_kernels/gpu_config.py`.
+The GPU-aware kernel config system below powered the old vLLM integration and
+is retained for reference only. Kernel configs were **not hardcoded**; they were
+computed from the GPU's actual hardware properties at startup via
+`triton_kernels/gpu_config.py`.
 
-Five properties determine the config:
+Five properties determined the config:
 
 | Property | Determines |
 |----------|-----------|
@@ -136,16 +146,20 @@ and (2) controlling which state machine checks are active.
 
 ## Shared Memory Interface
 
-The daemon and vLLM plugin communicate through a single byte in POSIX shared memory.
+The daemon and the llama.cpp controller communicate through a single byte in
+POSIX shared memory.
 
 - **Path**: `/dev/shm/ebpf-telem-state` (configurable via `--shm-path`)
 - **Format**: 1 byte, values 0-4 mapping to the five states
 - **Writer**: daemon opens with `O_CREATE | O_RDWR`, writes atomically
-- **Reader**: vLLM plugin opens with `O_RDONLY`, mmaps read-only
+- **Reader**: llama.cpp controller opens with `O_RDONLY`, mmaps read-only
 - **Atomicity**: single-byte writes are atomic on x86-64
 
-The daemon writes every poll cycle (default 10ms). The vLLM plugin reads once per
-Transformer layer, so the state is checked at layer boundaries, not per-token.
+The daemon writes every poll cycle (default 10ms). The controller reads it on
+its own poll interval (default 500ms) and only acts when the state *changes*
+(restarting `llama-server` with the new profile). Unlike the old vLLM design
+there is no per-layer read -- adaptation is coarse and state-driven, not
+per-request.
 
 ## Filtering Pipeline
 
@@ -178,14 +192,17 @@ thermal signal is a boolean NVML throttle flag, so it uses only a `DwellTimer`
 | `daemon/src/ebpf_cpu_monitor.c` | CPU cache monitoring via libbpf          |
 | `daemon/src/perf_counter.c` | Raw perf_event_open fallback backend       |
 | `ebpf/cpu_cache_monitor.c` | eBPF program for LLC miss counting          |
-| `triton_kernels/gpu_config.py` | GPU property queries, config computation |
-| `triton_kernels/portfolio.py` | Kernel portfolio manager, dynamic dispatch |
-| `triton_kernels/attention_*.py` | Five FlashAttention kernel variants    |
-| `vllm_plugin/dispatcher.py` | Adaptive dispatcher for vLLM integration  |
-| `vllm_plugin/shm_reader.py` | Python shared memory reader                |
-| `benchmarks/harness.py`     | Benchmark orchestration and result collection |
-| `benchmarks/run_all.py`     | Full benchmark suite runner                 |
+| `llama_cpp_plugin/controller.py` | SHM watch, llama-server restart on state change |
+| `llama_cpp_plugin/profiles.py` | HardwareState -> llama-server argument profiles |
+| `llama_cpp_plugin/client.py` | Minimal stdlib HTTP client for llama-server   |
+| `llama_cpp_plugin/shm_reader.py` | Python shared memory reader (runtime-agnostic) |
+| `llama_cpp_plugin/shm_writer.py` | Python SHM writer (benchmark/test simulation)  |
+| `triton_kernels/*`       | Legacy Triton kernel portfolio (reference only) |
+| `benchmarks/harness.py`  | Legacy Triton benchmark orchestration          |
+| `benchmarks/run_all.py`  | Legacy Triton benchmark suite runner           |
+| `benchmarks/llama_cpp_runner.py` | llama.cpp adaptive benchmark runner     |
 | `benchmarks/noise_injector.py` | Hardware noise injection tools          |
 | `scripts/setup_env.sh`      | Development environment setup               |
+| `scripts/setup_llama_cpp.sh` | Build llama.cpp for the adaptive runtime   |
 | `scripts/analyze_results.py`| Post-benchmark analysis and reporting       |
 | `config.toml`               | Default daemon configuration                |

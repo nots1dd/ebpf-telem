@@ -1,8 +1,14 @@
 """
-Kernel Portfolio Manager.
+Kernel Portfolio Manager.  [LEGACY / reference only]
 
-Manages the 5 pre-compiled Triton kernel variants and provides
-a dispatch interface based on hardware state.
+This module was the dispatch core of the original vLLM integration: it read
+the hardware state from shared memory and dispatched to a per-state Triton
+FlashAttention kernel. The inference runtime has since moved to llama.cpp
+(`llama_cpp_plugin/`), whose kernels are compiled into the binary and cannot
+be hot-swapped per layer. The portfolio no longer touches shared memory and
+is **not on the runtime path** -- it survives as a documented artifact of the
+kernel-swap research and as the target of the legacy Triton benchmark suite
+(`benchmarks/run_all.py`).
 
 Configs are computed from GPU properties at startup. The same kernel
 implementations run on any GPU -- only the config parameters change.
@@ -12,10 +18,7 @@ import torch
 import triton
 import triton.language as tl
 from enum import IntEnum
-from typing import Dict, Callable, Optional
-import os
-import mmap
-import struct
+from typing import Dict
 import logging
 
 logger = logging.getLogger(__name__)
@@ -29,38 +32,17 @@ class HardwareState(IntEnum):
     GPU_THERMAL_THROTTLED = 4
 
 
-SHM_PATH = os.environ.get("EBPF_TELEM_SHM", "/dev/shm/ebpf-telem-state")
-
-
 class KernelPortfolio:
     def __init__(self):
         self._kernels: Dict[HardwareState, callable] = {}
         self._configs: Dict[HardwareState, dict] = {}
-        self._current_state = HardwareState.OPTIMISTIC
-        self._shm_fd: Optional[int] = None
-        self._shm_mmap: Optional[mmap.mmap] = None
 
     def register(self, state: HardwareState, kernel_fn: callable, config: dict = None):
         self._kernels[state] = kernel_fn
         if config:
             self._configs[state] = config
 
-    def get_current_state(self) -> HardwareState:
-        try:
-            if self._shm_mmap is None:
-                self._shm_fd = os.open(SHM_PATH, os.O_RDONLY)
-                self._shm_mmap = mmap.mmap(self._shm_fd, 1, mmap.MAP_SHARED, mmap.PROT_READ)
-            self._shm_mmap.seek(0)
-            raw = self._shm_mmap.read(1)
-            if raw:
-                self._current_state = HardwareState(raw[0])
-        except (OSError, ValueError):
-            pass
-        return self._current_state
-
-    def dispatch(self, state: Optional[HardwareState] = None, **kwargs):
-        if state is None:
-            state = self.get_current_state()
+    def dispatch(self, state: HardwareState, **kwargs):
         kernel_fn = self._kernels.get(state, self._kernels.get(HardwareState.OPTIMISTIC))
         if kernel_fn is None:
             raise RuntimeError(f"No kernel registered for state {state}")
@@ -73,12 +55,6 @@ class KernelPortfolio:
             kwargs.setdefault("num_stages", config["num_stages"])
 
         return kernel_fn(**kwargs)
-
-    def shutdown(self):
-        if self._shm_mmap:
-            self._shm_mmap.close()
-        if self._shm_fd is not None:
-            os.close(self._shm_fd)
 
 
 _portfolio: Optional[KernelPortfolio] = None
