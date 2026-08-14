@@ -1,5 +1,14 @@
 # vLLM Plugin
 
+## Status
+
+> **The vLLM `AttentionBackend` integration below is NOT implemented.** The
+> repository ships only the standalone `ShmReader` + `AdaptiveDispatcher`
+> classes (`vllm_plugin/`), which the benchmarks use directly. There is no
+> `AdaptiveAttentionBackend` class and no vLLM registry wiring in this repo.
+> The "Integration with vLLM" section is a *proposal* for how to wire it up,
+> unverified against any vLLM release.
+
 ## Overview
 
 The vLLM plugin provides adaptive attention dispatch for vLLM inference serving.
@@ -139,7 +148,8 @@ output = get_kernel_for_state(
 
 ## Dependencies
 
-- Python standard library: `mmap`, `os`, `enum`, `time`, `logging`
-- `triton_kernels` package (for kernel portfolio)
-- PyTorch (for tensor operations)
-- No external dependencies required for the reader/dispatcher themselves
+- `vllm_plugin/shm_reader.py` -- Python standard library only (`mmap`, `os`,
+  `enum`)
+- `vllm_plugin/dispatcher.py` -- `torch`, `triton_kernels` (for the portfolio)
+- The kernel portfolio (`triton_kernels/`) needs `torch`, `triton`, and
+  `nvidia-ml-py`

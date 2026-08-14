@@ -1,5 +1,11 @@
 # Integrating with vLLM
 
+> **Status:** this guide describes an integration that is **not implemented or
+> tested in this repository**. The repo ships the standalone `ShmReader` +
+> `AdaptiveDispatcher` (`vllm_plugin/`) plus the kernel portfolio; wiring them
+> into vLLM as an `AttentionBackend` is open work. The steps below are a
+> proposal and will need adjustment for your vLLM version.
+
 This guide explains how to add the adaptive kernel dispatch plugin to any
 LLM that uses vLLM as its inference runtime.
 

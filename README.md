@@ -39,7 +39,7 @@ pick a kernel tuned for the current bottleneck.
 - **Consumers** — a Triton FlashAttention kernel portfolio (one kernel per
   state) with GPU-aware config math in `triton_kernels/gpu_config.py`, a vLLM
   dispatcher plugin (`vllm_plugin/`), and a benchmark suite
-  (`benchmarks/run_all.py` + `analyze_results.py`).
+  (`benchmarks/run_all.py` + `scripts/analyze_results.py`).
 - **Tests** — 14 C unit tests covering the filter pipeline and state machine.
 
 ## Layout
@@ -53,8 +53,8 @@ daemon/                   C daemon (embeds the BPF blob as ebpf_prog_blob.o)
   tests/                  C unit tests
 triton_kernels/           FlashAttention kernels + gpu_config.py
 vllm_plugin/              shm_reader.py + dispatcher
-benchmarks/               run_all.py + analyze_results.py
-scripts/                  setup/run helpers
+benchmarks/               run_all.py
+scripts/                  setup/run/analyze helpers (analyze_results.py)
 docs/                     design + component docs
 ```
 
@@ -116,7 +116,7 @@ currently inert (see limitations).
 
 ```sh
 triton-env/bin/python -m benchmarks.run_all --output results.json
-triton-env/bin/python benchmarks/analyze_results.py results.json
+triton-env/bin/python scripts/analyze_results.py results.json
 ```
 
 `vllm_plugin/dispatcher.py` maps the SHM byte to a kernel in `triton_kernels/`

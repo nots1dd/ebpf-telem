@@ -29,9 +29,9 @@ appropriate kernel in nanoseconds.
 ```
 +------------------+     +-------------------+
 | Linux Kernel     |     | GPU Hardware      |
-| (eBPF)           |     | (CUPTI / NVML)    |
-| - CPU L3 Misses  |     | - L2 Hit Rate*    |
-| - Run Queue Len  |     | - VRAM Read BW*   |
+| (eBPF + /proc)   |     | (NVML; CUPTI stub)|
+| - LLC Refs/Misses|     | - L2 Hit Rate*    |
+| - Run Queue Len* |     | - VRAM Read BW*   |
 | - NUMA Faults    |     | - SM Clock / Temp |
 +--------+---------+     +---------+---------+
          |                         |
@@ -62,7 +62,9 @@ appropriate kernel in nanoseconds.
 +--------------------------------------------------+
 ```
 
-*CUPTI metrics skipped in Tier 3 (Legacy) GPUs.
+*CUPTI is a stub -- L2 hit rate and DRAM BW are not measured on any tier (see
+§5.2), so the L2/VRAM states below never fire on any GPU. Run-queue length is
+read from `/proc/stat` (`procs_running`), not measured in BPF (see §3.2).
 
 ---
 
@@ -93,9 +95,9 @@ appropriate kernel in nanoseconds.
 
 | Property | Value |
 |----------|-------|
-| **Trigger** | L2 hit rate EMA < 20% for 3 cycles (150ms CUPTI) |
+| **Trigger** | L2 hit rate EMA < 20% for 3 cycles (150ms) -- *(inert, CUPTI stubbed)* |
 | **Exit** | EMA > 50% for 5 cycles (250ms) |
-| **Metric Source** | CUPTI PM Sampling `l2_cache_hit_rate` (Tier 1 & 2 only) |
+| **Metric Source** | CUPTI PM Sampling `l2_cache_hit_rate` (not implemented) |
 | **Kernel Config** | BLOCK_M=32, BLOCK_N=32, num_warps=4, num_stages=1, FP16 |
 | **Shared Memory** | ~8 KB/block |
 | **Rationale** | Tiny tiles fit in SM registers/L1, bypassing contaminated L2 |
@@ -104,9 +106,9 @@ appropriate kernel in nanoseconds.
 
 | Property | Value |
 |----------|-------|
-| **Trigger** | VRAM read BW EMA > 85% of max for 3 cycles (150ms) |
+| **Trigger** | VRAM read BW EMA > 85% of max for 3 cycles (150ms) -- *(inert, CUPTI stubbed)* |
 | **Exit** | EMA < 60% for 5 cycles (250ms) |
-| **Metric Source** | CUPTI `dram_read_throughput` / NVML max BW (Tier 1 & 2 only) |
+| **Metric Source** | CUPTI `dram_read_throughput` / NVML max BW (not implemented) |
 | **Kernel Config** | BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3, FP16 |
 | **Shared Memory** | ~144 KB/block |
 | **Rationale** | Large tiles maximize compute-to-memory ratio, reducing total bus traffic |
@@ -141,7 +143,7 @@ When multiple states are active simultaneously, the state machine uses this prio
 
 1. **GPU_THERMAL_THROTTLED** (safety: hardware protection)
 2. **VRAM_SATURATED** (most severe performance degradation)
-3. **GPU_L2_THRASHED** (Tier 1 & 2 only)
+3. **GPU_L2_THRASHED** (inert -- CUPTI is a stub, never fires)
 4. **CPU_CACHE_STARVED**
 5. **OPTIMISTIC** (default)
 
@@ -151,9 +153,8 @@ When multiple states are active simultaneously, the state machine uses this prio
 
 ### 3.1 Unified Telemetry Daemon (`daemon/`)
 
-**Language**: C (libbpf for eBPF, direct NVML calls; chosen over Rust/aya to
-avoid the tracefs DAC limitation on tracepoint attach and to access all APIs
-directly)
+**Language**: C (libbpf for eBPF, direct NVML calls; chosen over the earlier
+Rust/aya prototype for direct NVML access and a dependency-light runtime)
 
 **Modules**:
 - `config.c` -- hand-written TOML parser, GPU tier detection
@@ -168,7 +169,8 @@ directly)
 
 **Polling architecture**:
 - eBPF/CPU: 10ms interval (configurable)
-- CUPTI: 50ms (Tier 1), 100ms (Tier 2), disabled (Tier 3)
+- CUPTI: stubbed (L2 hit rate / DRAM BW not measured; the 50ms CUPTI poll
+  interval in `config.toml` is unused)
 - NVML: 50ms (all tiers)
 
 ### 3.2 eBPF Programs (`ebpf/`)
@@ -194,9 +196,14 @@ with different `tl.constexpr` parameters (BLOCK_M, BLOCK_N, num_warps, num_stage
 
 ### 3.4 vLLM Plugin (`vllm_plugin/`)
 
-**Integration method**: New `AttentionBackend` subclass registered in vLLM's
-`AttentionBackendEnum`. The `forward()` method reads shared memory and dispatches
-to the appropriate kernel variant.
+**Current state**: ships a standalone `ShmReader` (reads the 1-byte state atom)
+and `AdaptiveDispatcher` (maps state -> portfolio kernel via `get_kernel_for_state`,
+falling back to the optimistic kernel). The benchmarks use these directly.
+
+**Planned integration**: an `AttentionBackend` subclass registered in vLLM's
+`AttentionBackendEnum`, whose `forward()` reads shared memory and dispatches to
+the appropriate kernel variant. **This is not implemented or tested** (see
+`docs/vllm_plugin.md`).
 
 ---
 
@@ -230,8 +237,8 @@ If EMA hovers at 34-36%, the state will not oscillate because:
 
 ### 4.3 Minimum Dwell Timers
 
-**Enter dwell**: 3 consecutive cycles at 10ms = 30ms (eBPF), 3 x 50ms = 150ms (CUPTI)
-**Exit dwell**: 5 consecutive cycles at 10ms = 50ms (eBPF), 5 x 50ms = 250ms (CUPTI)
+**Enter dwell**: 3 consecutive cycles at 10ms = 30ms (eBPF), 3 x 50ms = 150ms (NVML)
+**Exit dwell**: 5 consecutive cycles at 10ms = 50ms (eBPF), 5 x 50ms = 250ms (NVML)
 
 **Purpose**: Even if EMA crosses hysteresis threshold, the condition must be sustained.
 A 10ms OS interrupt will not trigger a state change because it won't survive 30ms.
@@ -264,17 +271,22 @@ Daemon reads every 10ms via `bpf_map_lookup_elem()`.
 
 ### 5.2 CUPTI GPU Monitoring
 
-**Metrics**: `l2_cache_hit_rate`, `dram_read_throughput`, `dram_utilization`
+**Status: STUB.** CUPTI is **not implemented** in the daemon. The `cupti`
+section is design intent only -- `gpu.c` contains no CUPTI code, and the
+`cupti_interval_ms` config value is unused. L2 hit rate and DRAM bandwidth are
+therefore not measured, and `GPU_L2_THRASHED` / `VRAM_SATURATED` never fire.
 
-**API**: PM Sampling (`cuptiPmSamplingEnable/Start/Stop/Decode`)
+**Metrics** (design intent): `l2_cache_hit_rate`, `dram_read_throughput`, `dram_utilization`
+
+**API** (design intent): PM Sampling (`cuptiPmSamplingEnable/Start/Stop/Decode`)
 - Non-blocking, does not serialize GPU workloads
 - Requires config image generated per GPU architecture
 - HW ring buffer (64 MB) decodes asynchronously
 
-**Overhead**:
+**Overhead** (projected, if implemented):
 - Tier 1 (A100/H100): 1-3% at 50ms polling
 - Tier 2 (RTX 30xx/40xx): 2-4% at 100ms polling
-- Tier 3 (Pascal/Turing): DISABLED (10-15% overhead)
+- Tier 3 (Pascal/Turing): would be DISABLED (10-15% overhead)
 
 ### 5.3 NVML Monitoring
 
@@ -311,6 +323,10 @@ Daemon reads every 10ms via `bpf_map_lookup_elem()`.
 ---
 
 ## 7. vLLM Integration
+
+> **Status:** the `AdaptiveAttentionBackend` wiring below is a design proposal
+> and does not exist in this repository yet (see §3.4 and `docs/vllm_plugin.md`).
+> What ships today is the standalone `ShmReader` + `AdaptiveDispatcher`.
 
 ### Integration Method
 
@@ -353,7 +369,7 @@ This ensures:
 
 ## 8. Testing & Evaluation Plan
 
-### 8.1 Unit Tests (`tests/`)
+### 8.1 Unit Tests (`daemon/tests/`)
 
 | Test | What it validates |
 |------|-------------------|
@@ -361,12 +377,18 @@ This ensures:
 | `test_ema_smooths_spike` | EMA does not jump to instantaneous spike value |
 | `test_hysteresis_enter_exit` | Hysteresis state transitions at correct thresholds |
 | `test_hysteresis_deadband` | Values in deadband do not cause state oscillation |
+| `test_inverted_hysteresis_enter_exit` | Inverted enter/exit threshold pairs still work |
 | `test_dwell_timer_requires_sustained_condition` | Dwell timer rejects transient conditions |
 | `test_dwell_timer_resets_on_false` | Dwell timer resets when condition clears |
+| `test_dwell_timer_exit_requires_clear_period` | Dwell timer requires clear period to exit |
 | `test_filter_pipeline_full` | End-to-end pipeline (EMA+Hysteresis+Dwell) |
 | `test_state_machine_optimistic_when_healthy` | Default state is OPTIMISTIC |
 | `test_state_machine_thermal_priority` | Thermal throttling overrides all other states |
+| `test_state_machine_priority_order` | Priority order resolves when multiple states active |
+| `test_state_machine_cupti_none_skips_l2_and_vram` | L2/VRAM states skipped when CUPTI is a stub |
 | `test_state_machine_skips_l2_on_legacy` | L2 state disabled for Tier 3 GPUs |
+
+14 tests total (`test_filter.c` + `test_state_machine.c`).
 
 ### 8.2 Integration Tests
 
@@ -413,8 +435,8 @@ This ensures:
 | GPU temperature | NVML | `nvmlDeviceGetTemperature` per sample |
 | GPU SM clock | NVML | `nvmlDeviceGetClockInfo` per sample |
 | LLC miss rate | eBPF daemon | `/proc` perf counters |
-| L2 hit rate | CUPTI PM Sampling | `l2_cache_hit_rate` metric |
- VRAM bandwidth | CUPTI PM Sampling | `dram_read_throughput` metric |
+| L2 hit rate | CUPTI PM Sampling (stub -- not measured) | `l2_cache_hit_rate` metric |
+| VRAM bandwidth | CUPTI PM Sampling (stub -- not measured) | `dram_read_throughput` metric |
 | State transitions | Daemon log | Count and timestamp of each state change |
 | Kernel swap overhead | Dispatcher log | Time between SHM read and kernel launch |
 
@@ -445,7 +467,10 @@ This ensures:
 ```bash
 # System packages
 sudo apt install -y clang llvm libelf-dev libbpf-dev bpftool
-sudo apt install -y nvidia-cuda-toolkit nvidia-utils-535
+
+# NVIDIA: working driver + NVML dev headers/libs. The daemon's Makefile looks
+# for the NVML header under /opt/cuda/.../include and libnvidia-ml.so under
+# /usr/lib (adjust NVML_CFLAGS/NVML_LIBS if yours differ).
 
 # Python environment
 python -m venv triton-env
@@ -477,12 +502,8 @@ sudo setcap cap_perfmon,cap_bpf=ep daemon/ebpf-telem-daemon
 # Terminal 1: Start daemon (unprivileged)
 ./daemon/ebpf-telem-daemon --shm-path /dev/shm/ebpf-telem-state
 
-# Terminal 2: Start vLLM with adaptive attention
-python -m vllm.entrypoints.openai.api_server \
-    --model meta-llama/Llama-2-7b-hf \
-    --attention-backend adaptive
-
-# Terminal 3: Run benchmarks
+# Terminal 2: Run the benchmark suite (drives the dispatcher directly;
+# the vLLM --attention-backend adaptive flag is NOT implemented yet)
 python -m benchmarks.run_all --output results.json
 ```
 
@@ -505,13 +526,13 @@ python -m benchmarks.run_all --output results.json
 | Criterion | Target | How to Measure |
 |-----------|--------|----------------|
 | Edge AI viability (GTX 1650) | No thermal crash | Scenario D on Tier 3 GPU |
-| Tier 3 overhead | < 1% | CUPTI disabled, only NVML polling |
+| Tier 3 overhead | < 1% | CUPTI stubbed (as on all tiers); only NVML + eBPF polling |
 | Kernel swap latency | < 1ms | CUDA event timing around dispatch |
 | Improved mean TPS under mixed load | 10-20% | Scenario E vs static dispatch |
 
 ### How to Judge if the Project is Working
 
-1. **Correctness**: All 10 unit tests pass. Integration test shows state changes
+1. **Correctness**: All 14 unit tests pass. Integration test shows state changes
    in response to injected noise.
 
 2. **Performance**: Run the full benchmark suite. If adaptive dispatch shows
@@ -526,8 +547,8 @@ python -m benchmarks.run_all --output results.json
    crashes occur, the system is stable.
 
 5. **Generality**: Test on at least 2 GPU tiers (e.g., A100 + RTX 3060).
-   If the tier detection correctly disables CUPTI on Tier 3 and the system
-   still adapts via eBPF + NVML, the tiered architecture works.
+   Since CUPTI is a stub on every tier, the practical test is that the system
+   adapts via eBPF + NVML alone on each tier.
 
 ---
 

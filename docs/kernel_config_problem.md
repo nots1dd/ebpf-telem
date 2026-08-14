@@ -88,9 +88,13 @@ vs. healthy), when it is actually a function of both the hardware state AND
 the GPU's physical resources. The same state needs different configs on
 different GPUs.
 
-## What Needs to Change
+## What Changed
 
-Kernel configs must be computed from the GPU's actual hardware properties:
+> This file is the early write-up of the failure. The updated version with the
+> fix and its (unreproduced) results is `docs/why_previous_approach_failed.md`.
+
+Kernel configs are now computed from the GPU's actual hardware properties
+at startup via `triton_kernels/gpu_config.py`:
 
 - Shared memory per SM -> determines max tile size
 - SM count -> determines how many blocks can run concurrently
@@ -98,8 +102,9 @@ Kernel configs must be computed from the GPU's actual hardware properties:
 - L2 cache size -> determines whether large tiles help or hurt
 - Memory bus width -> determines bandwidth sensitivity
 
-Instead of a fixed mapping from state to config, we need a function:
+`build_dynamic_portfolio()` queries `torch.cuda` and `pynvml` (from
+`nvidia-ml-py`), then computes per-state configs. The same 5 kernel
+implementations are used on every GPU -- only the config parameters change.
 
-    config = compute_config(gpu_properties, hardware_state)
-
-This produces the right config for any GPU, not just the one we designed for.
+See `docs/why_previous_approach_failed.md` and `docs/triton_kernels.md` for the
+current state and the caveat that the adaptive results are not yet proven.

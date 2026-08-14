@@ -1,9 +1,9 @@
-- [ ] vllm plugin and how to inject
+- [ ] vllm plugin and how to inject (AttentionBackend wiring is NOT implemented; only the standalone dispatcher exists)
 
-- [ ] read and verify daemon code 
+- [x] read and verify daemon code
 
-- [ ] implement cupti monitoring (stub currently)
+- [ ] implement cupti monitoring (stub currently; L2/VRAM states never fire)
 
-- [ ] verify benchmarks and logic
+- [x] verify benchmarks and logic
 
-- [ ] read and verify triton kernels
+- [x] read and verify triton kernels

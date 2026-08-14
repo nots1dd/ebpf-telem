@@ -99,11 +99,16 @@ at startup via `triton_kernels/gpu_config.py`:
 - L2 cache size -> determines whether large tiles help or hurt
 - Memory bus width -> determines bandwidth sensitivity
 
-The `build_dynamic_portfolio()` function queries `torch.cuda` and `pynvml`,
-then computes per-state configs. The same 5 kernel implementations are used
-on every GPU -- only the config parameters change.
+The `build_dynamic_portfolio()` function queries `torch.cuda` and `pynvml` (the
+module provided by `nvidia-ml-py`), then computes per-state configs. The same 5
+kernel implementations are used on every GPU -- only the config parameters
+change.
 
 ### Results After the Fix
+
+> **Caveat:** these numbers come from a single early run on the GTX 1650 and
+> have not been reproduced. The README's current status is that the adaptive
+> dispatch has **not** been proven to beat a fixed kernel yet.
 
 On GTX 1650, all kernels now run at appropriate speeds:
 

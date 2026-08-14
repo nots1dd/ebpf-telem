@@ -176,6 +176,10 @@ Results are saved as JSON with one entry per benchmark run:
 
 ### Benchmark Results (GTX 1650, GPU-Aware Configs)
 
+> **Caveat:** the numbers below come from a single early run and have not been
+> reproduced. The current status (see README) is that the adaptive dispatch has
+> **not** been proven to beat a fixed kernel — treat these as aspirational.
+
 With GPU-aware configs, all kernels now run at appropriate speeds for the hardware:
 
 | Kernel | Config | Baseline P50 |
