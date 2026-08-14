@@ -1,6 +1,8 @@
 CC ?= cc
 LD ?= ld
 CLANG ?= clang
+# Added CLANG_FORMAT variable for flexibility
+CLANG_FORMAT ?= clang-format
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
 CFLAGS += -std=gnu11
 
@@ -28,6 +30,7 @@ SRCS := \
 	src/shm.c
 
 OBJS := $(SRCS:.c=.o)
+FORMAT_FILES := $(SRCS) $(wildcard src/*.h) $(wildcard tests/*.c)
 
 all: ebpf-telem-daemon
 
@@ -53,8 +56,11 @@ test: tests/test_filter tests/test_state_machine
 	./tests/test_filter
 	./tests/test_state_machine
 
+format:
+	$(CLANG_FORMAT) -i $(FORMAT_FILES)
+
 clean:
 	rm -f ebpf-telem-daemon $(OBJS) $(BLOB_OBJ)
 	rm -f tests/test_filter tests/test_state_machine
 
-.PHONY: all test clean
+.PHONY: all test clean format
