@@ -1,38 +1,66 @@
 # Controller configuration. Contract: docs/INTERFACES.md section 5.
+# State/profile definitions and reasoning: docs/STATES_AND_PROFILES.md.
 
 [shm]
-path = "/dev/shm/ebpf-telem-state"
-poll_ms = 100
+path = "/dev/shm/ebpf-telem-state"   # 1-byte state file written by the daemon
+poll_ms = 100                      # how often the controller polls the byte
 
 [server]
 binary = "llama.cpp/build/bin/llama-server"
 model = "qwen2.5-0.5b-instruct-q8_0.gguf"
 
 [proxy]
-listen_port = 8100
+listen_port = 8100                 # the single public endpoint for clients
 enabled = true
 
 [pool]
-startup_timeout_s = 30
-min_action_interval_s = 2.0
+startup_timeout_s = 30             # per-member /health wait during spawn
+min_action_interval_s = 2.0        # anti-churn: min seconds between action sets
 
+# ---------------------------------------------------------------------------
+# Profiles: one pre-warmed llama-server per entry. The proxy re-points between
+# them on state changes (~0 ms, no restart). Spawned sequentially in the order
+# below, so under VRAM pressure the reduced member gets its allocation before
+# lowpower competes for the remainder.
+#
+# llama-server flags used below:
+#   -ngl N   layers offloaded to the GPU (999 = all; Qwen2.5-0.5B has 24)
+#   -fa on   flash attention: less KV-cache memory traffic
+#   -c N     context size in tokens; KV VRAM scales with this
+#   -t N     CPU threads for prompt processing / host-side work
+#   -b N     logical batch size (max tokens per decode step)
+#   -ub N    physical micro-batch size (max tokens per kernel launch)
+# ---------------------------------------------------------------------------
+
+# full: maximum throughput. Everything on the GPU, all physical cores.
+# Footprint ~635 MB VRAM. Used in states 0 (HEALTHY), 1 (CPU), 3 (GPU busy).
 [profiles.full]
 port = 8110
 args = ["-ngl", "999", "-fa", "on", "-c", "2048", "-t", "4", "-b", "512", "-ub", "512"]
 
+# reduced: fits scarce VRAM. Only 8/24 layers on the GPU (~335 MB total) and a
+# halved context so it can spawn and serve while a co-tenant holds most of the
+# card. Costs throughput (~30-40 tok/s vs ~155) but keeps the service alive.
+# Used in state 2 (VRAM_PRESSURE).
 [profiles.reduced]
 port = 8111
 args = ["-ngl", "8", "-fa", "on", "-c", "1024", "-t", "4", "-b", "256", "-ub", "256"]
 
+# lowpower: minimal GPU power draw. 4/24 layers on the GPU, 2 CPU threads,
+# small batches: cuts GPU work per token so clocks/temperature can recover.
+# Used in state 4 (THERMAL_THROTTLED).
 [profiles.lowpower]
 port = 8112
 args = ["-ngl", "4", "-fa", "on", "-c", "1024", "-t", "2", "-b", "128", "-ub", "128"]
 
 [policy]
+# state -> pool profile: only GPU-rooted states change the profile; CPU
+# contention is fixed with scheduler levers, GPU SM contention with admission.
 state_profile = { HEALTHY = "full", CPU_CONTENTION = "full", VRAM_PRESSURE = "reduced", GPU_COMPUTE_CONTENDED = "full", THERMAL_THROTTLED = "lowpower" }
+# max in-flight inference requests per state (-1 = unlimited)
 admission = { HEALTHY = -1, CPU_CONTENTION = -1, VRAM_PRESSURE = 2, GPU_COMPUTE_CONTENDED = 1, THERMAL_THROTTLED = 2 }
 cpu_governor_enabled = true
-cpu_governor_cores = 3
+cpu_governor_cores = 3             # physical cores reserved for the server in state 1
 # Containment: on state 1, same-UID CPU hogs (> contain_cpu_pct of one CPU
 # over a ~300 ms /proc window) get restricted to the complement of the
 # reserved cores. Everything touched is restored on state exit AND on
