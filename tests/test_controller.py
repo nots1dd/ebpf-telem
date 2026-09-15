@@ -232,6 +232,49 @@ class ControllerE2ETest(unittest.TestCase):
             victim.kill()
             victim.wait(timeout=5)
 
+    def test_recontain_catches_hog_started_after_state_entry(self):
+        full = set(os.sched_getaffinity(0))
+        if full != set(range(os.cpu_count() or 1)) or len(full) < 4:
+            self.skipTest("needs an unrestricted multi-CPU affinity mask")
+        self.start_controller()
+        self.assertTrue(
+            wait_until(lambda: self.proxy_served_by(self.ports["full"]), 30.0),
+            "proxy did not come up pointing at the full member",
+        )
+        # enter state 1 with NO hog running: entry scan finds nothing
+        write_state(self.shm_path, 1)
+        self.assertTrue(
+            wait_until(
+                lambda: any(r.get("to") == 1 for r in read_log(self.log_path)),
+                15.0),
+            "state 1 was never applied",
+        )
+        # a hog that starts AFTER the entry must still be contained by the
+        # periodic rescan
+        victim = subprocess.Popen(["yes"], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+        try:
+            victim_full = set(os.sched_getaffinity(victim.pid))
+            self.assertTrue(
+                wait_until(
+                    lambda: set(os.sched_getaffinity(victim.pid)) != victim_full,
+                    20.0,
+                ),
+                "hog started after state-1 entry was never contained",
+            )
+            self.assertTrue(
+                wait_until(
+                    lambda: any(r.get("event") == "contain_refresh"
+                                and victim.pid in r.get("pids", [])
+                                for r in read_log(self.log_path)),
+                    5.0,
+                ),
+                "no contain_refresh record for the late hog",
+            )
+        finally:
+            victim.kill()
+            victim.wait(timeout=5)
+
     def test_dry_run_spawns_nothing(self):
         write_state(self.shm_path, 2)
         self.start_controller("--dry-run")

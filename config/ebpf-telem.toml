@@ -39,3 +39,7 @@ cpu_governor_cores = 3
 # controller shutdown. The controller's ancestor chain is never touched.
 contain_enabled = true
 contain_cpu_pct = 50
+# While CPU_CONTENTION persists, rescan every this-many seconds for hogs
+# that started after the state was entered (entry-time scan alone would
+# miss them).
+contain_rescan_s = 3.0

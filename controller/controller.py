@@ -61,6 +61,9 @@ class Controller:
         self.exclude_pid_file = args.exclude_pid_file or cfg.shm_exclude_pid_file
         self.applied_state: HardwareState | None = None
         self.pinned_pid: int | None = None
+        self.pin_cpus: list[int] = []
+        self.contain_rescan_s = float(cfg.policy.get("contain_rescan_s", 3.0))
+        self._last_contain_scan = 0.0
         self._stop = threading.Event()
 
     def request_stop(self, *_args) -> None:
@@ -141,10 +144,12 @@ class Controller:
                     try:
                         cpus = self.governor.apply(pid)
                         self.pinned_pid = pid
+                        self.pin_cpus = cpus
                         actions.append("governor_pin:" + ",".join(map(str, cpus)))
                         if contain_on:
                             contained = self.governor.contain(
                                 cpus, self._protected_pids())
+                            self._last_contain_scan = time.monotonic()
                             if contained:
                                 actions.append(
                                     "governor_contain:" + ",".join(map(str, contained)))
@@ -172,6 +177,31 @@ class Controller:
         })
         self.applied_state = state
 
+    def _maybe_recontain(self) -> None:
+        # Containment normally runs once on state-1 entry, but a hog that
+        # starts AFTER the entry would never be caught. While CPU_CONTENTION
+        # stays active, rescan periodically; already-contained pids are
+        # skipped by the governor, so this is cheap and idempotent.
+        if self.dry_run or self.applied_state != HardwareState.CPU_CONTENTION:
+            return
+        if not self.cfg.policy.get("cpu_governor_enabled", False):
+            return
+        if not self.cfg.policy.get("contain_enabled", True):
+            return
+        if not self.pin_cpus or self.pool is None:
+            return
+        now = time.monotonic()
+        if now - self._last_contain_scan < self.contain_rescan_s:
+            return
+        self._last_contain_scan = now
+        new = self.governor.contain(self.pin_cpus, self._protected_pids())
+        if new:
+            self.log.action({
+                "ts_ms": int(time.time() * 1000),
+                "event": "contain_refresh",
+                "pids": new,
+            })
+
     def run(self) -> int:
         self.start()
         poll_s = self.cfg.shm_poll_ms / 1000.0
@@ -181,6 +211,7 @@ class Controller:
             if state != self.applied_state:
                 if self.applied_state is None or self.antichurn.allow():
                     self.apply_state(state)
+            self._maybe_recontain()
             if self.pool is not None:
                 for name in self.pool.check():
                     self.log.action({

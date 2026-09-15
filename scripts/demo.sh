@@ -49,6 +49,8 @@ STATIC_PORT=8130
 PROXY_PORT=8100
 PIDS=()
 STATIC_PID=""
+NOISE_PID=""
+CTRL_PID=""
 
 step() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
 note() { printf '   %s\n' "$1"; }
@@ -115,7 +117,8 @@ PY
 start_controller() {
     python3 -m controller.controller --config config/ebpf-telem.toml \
         >"$CTRL_LOG" 2>&1 &
-    PIDS+=($!)
+    CTRL_PID=$!
+    PIDS+=($CTRL_PID)
     python3 - <<PY
 import sys
 from benchmarks import harness
@@ -126,10 +129,11 @@ PY
 }
 
 stop_controller() {
-    local pid="${PIDS[-1]}"
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    unset 'PIDS[-1]'
+    [ -z "$CTRL_PID" ] && return 0
+    kill "$CTRL_PID" 2>/dev/null || true
+    wait "$CTRL_PID" 2>/dev/null || true
+    PIDS=("${PIDS[@]/$CTRL_PID}")
+    CTRL_PID=""
     python3 - <<PY
 from benchmarks import harness
 harness.wait_port_free($PROXY_PORT, timeout_s=15.0)
@@ -138,14 +142,16 @@ PY
 
 start_hog() {
     benchmarks/noise/cpu_hog --threads 8 --mode cache --size-mb 64 --duration 0 &
-    PIDS+=($!)
+    NOISE_PID=$!
+    PIDS+=($NOISE_PID)
 }
 
 stop_noise() {
-    local pid="${PIDS[-1]}"
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    unset 'PIDS[-1]'
+    [ -z "$NOISE_PID" ] && return 0
+    kill "$NOISE_PID" 2>/dev/null || true
+    wait "$NOISE_PID" 2>/dev/null || true
+    PIDS=("${PIDS[@]/$NOISE_PID}")
+    NOISE_PID=""
 }
 
 mkdir -p results
@@ -171,6 +177,7 @@ daemon/ebpf-telem-daemon --shm-path "$SHM" --telemetry-out "$TELEM" \
     >"$DAEMON_LOG" 2>&1 &
 PIDS+=($!)
 start_controller
+sleep 5   # let the pool-spawn CPU burst settle so the baseline reads HEALTHY
 note "baseline state byte: $(state_byte)"
 bench $PROXY_PORT 8 baseline
 
@@ -198,11 +205,12 @@ bench $STATIC_PORT 12 cpu_static
 stop_noise
 sleep 5   # let the machine recover
 
-# ADAPTIVE arm: controller + warm pool back up, same hog.
-note "restarting adaptive stack for the adaptive arm..."
-start_controller
+# ADAPTIVE arm: hog first (so the state is already 1 when the controller's
+# entry scan runs), then the adaptive stack.
 start_hog
-sleep 8
+sleep 2
+note "starting adaptive stack (state byte should already be 1)..."
+start_controller
 if wait_state 1 10; then note "state byte: 1 (CPU_CONTENTION) - detected"; else note "state byte: $(state_byte) (expected 1; continuing)"; fi
 grep -h state_change "$CTRL_LOG" | tail -2 | sed 's/^/   ctrl: /' || true
 bench $PROXY_PORT 12 cpu_adaptive
@@ -222,7 +230,8 @@ harness.wait_port_free($STATIC_PORT, timeout_s=15.0)
 PY
 triton-env/bin/python benchmarks/noise/gpu_burn.py --vram-mb 2000 --duration 0 \
     >results/demo_gpu_burn.log 2>&1 &
-PIDS+=($!)
+NOISE_PID=$!
+PIDS+=($NOISE_PID)
 sleep 8   # let the burn grab and hold the VRAM
 note "state byte under pressure: $(state_byte)"
 

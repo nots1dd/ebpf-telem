@@ -1,0 +1,164 @@
+# States and Profiles
+
+This document defines the five hardware states, the three server profiles
+they map to, and the reasoning behind every parameter. The machine-readable
+versions live in `daemon/src/config.c` (thresholds) and
+`config/ebpf-telem.toml` (profiles and policy).
+
+All thresholds are tunable: daemon via `--config FILE` (flat `key = value`),
+controller via the TOML. Nothing here is sacred - the values below are the
+ones validated on the GTX 1650.
+
+## 1. The five states
+
+The daemon evaluates all conditions every 50 ms and publishes the
+highest-priority active one. Priority order (highest first): **4 > 2 > 3 > 1
+> 0** - thermal safety beats availability, availability beats throughput.
+
+### 0 - HEALTHY (default)
+
+Everything nominal. No action beyond serving from the `full` profile with
+unlimited admission.
+
+### 1 - CPU_CONTENTION
+
+| | |
+|---|---|
+| Enter | runq_ema >= 12 **and** busy_ema >= 90%, sustained 3 cycles (30 ms). If LLC counters are available (CAP_PERFMON): llc_miss_ema >= 35% is an alternative trigger |
+| Exit | runq_ema < 8 (or busy < 70% / LLC < 15%), sustained 5 cycles |
+| Signals | `/proc/stat` runqueue + busy% (unprivileged); eBPF ctx-switch rate + perf LLC misses when caps allow |
+| Action | governor: pin server to 3 least-loaded physical cores, contain hogs to the rest; profile stays `full`; admission unlimited |
+
+Reasoning: host CPU contention starves llama.cpp's prompt processing and
+kernel-submission threads. The fix is scheduling, not a different server
+config, so the profile does not change. runq >= 12 on an 8-CPU machine means
+~1.5 runnable tasks per core - real contention, not a burst. (Thresholds
+scale with core count; tune `cpu_runq_enter` on bigger hosts.)
+
+### 2 - VRAM_PRESSURE
+
+| | |
+|---|---|
+| Enter | free VRAM < 900 MB, **or** foreign processes hold > 1024 MB, sustained 3 cycles (150 ms) |
+| Exit | free VRAM > 1500 MB and foreign VRAM < 256 MB, sustained 5 cycles |
+| Signals | NVML memory info + per-process VRAM (minus the pool's own PIDs) |
+| Action | proxy re-points to the `reduced` profile; admission 2 |
+
+Reasoning: on a 4 GB card, VRAM is the resource that fails **hard** - a
+full-offload server that cannot allocate does not get slow, it dies. The
+900 MB enter threshold is the full profile's footprint (~635 MB) plus margin:
+below it, the full profile could not (re)start. The reduced profile needs
+only ~335 MB, so it still fits. This state is the system's headline result:
+static availability 0.0 vs adaptive 1.0 (see [RESULTS.md](RESULTS.md)).
+
+### 3 - GPU_COMPUTE_CONTENDED
+
+| | |
+|---|---|
+| Enter | util_gpu_ema >= 90% sustained 3 cycles **and** at least one foreign GPU process exists |
+| Exit | util < 60% (or the foreign process leaves), sustained 5 cycles |
+| Signals | NVML utilization + process list |
+| Action | admission 1 (serialize inference); profile stays `full` |
+
+Reasoning: two compute workloads time-slicing one SM array waste work per
+token; measured +44% useful throughput from serializing our side. The
+foreign-process requirement matters: our own generation legitimately pegs
+util.gpu at ~100%, and without it the state would fire on every request
+(this was a real bug found in bring-up). The tradeoff - queued requests wait,
+so P99 rises - is accepted and documented.
+
+### 4 - THERMAL_THROTTLED
+
+| | |
+|---|---|
+| Enter | NVML throttle-reason bits (SW/HW thermal) set, **or** temp >= 80 C, **or** SM clock < 60% of max while util > 50% - any, sustained 3 cycles |
+| Exit | condition clear 5 cycles and temp < 70 C |
+| Signals | NVML throttle reasons, temperature, clocks |
+| Action | proxy re-points to the `lowpower` profile; admission 2 |
+
+Reasoning: when the GPU is thermally limited, the only useful move is to cut
+its work and let clocks recover. Three redundant triggers because hardware
+reporting varies: some cards expose throttle bits, some only show the
+symptom (clock droop under load). On this desktop GTX 1650 the cooler never
+lets the card near 83 C, so the state is exercised via `--simulate` and unit
+tests rather than live; on a fanless/laptop Turing it is the path that
+prevents thermal shutdown.
+
+## 2. The three profiles
+
+Profiles are pre-spawned `llama-server` processes. Only startup knobs exist
+in llama.cpp, which is exactly why the pool exists: the knobs that matter are
+baked in before traffic arrives.
+
+### `full` (port 8110) - states 0, 1, 3
+
+```
+-ngl 999 -fa on -c 2048 -t 4 -b 512 -ub 512
+```
+
+| Flag | Value | Why |
+|---|---|---|
+| `-ngl 999` | all 24 layers on GPU | the 0.5B Q8 model fits in ~635 MB; GPU decode is ~3.5x CPU decode here |
+| `-fa on` | flash attention | less KV memory traffic; free on Turing |
+| `-c 2048` | context | enough for the workload; every extra GB of KV is VRAM the pressure states need |
+| `-t 4` | 4 threads = 4 physical cores | more threads on 4C/8T just add contention |
+| `-b/-ub 512` | batch | llama.cpp defaults; generation is decode-bound so batching changes little |
+
+### `reduced` (port 8111) - state 2
+
+```
+-ngl 8 -fa on -c 1024 -t 4 -b 256 -ub 256
+```
+
+| Flag | Value | Why |
+|---|---|---|
+| `-ngl 8` | 8 of 24 layers on GPU | ~1/3 of weights on GPU -> ~335 MB total footprint, fits in the < 900 MB gap the state is defined by |
+| `-c 1024` | halved context | KV cache VRAM scales with context; shrinking it is what makes the member small enough to spawn under pressure |
+| `-b/-ub 256` | smaller batches | less transient VRAM and less DRAM bandwidth demand |
+
+Cost: ~31-42 tok/s instead of ~155. That is the price of serving at all when
+a co-tenant holds 3.2 GB of the card.
+
+### `lowpower` (port 8112) - state 4
+
+```
+-ngl 4 -fa on -c 1024 -t 2 -b 128 -ub 128
+```
+
+| Flag | Value | Why |
+|---|---|---|
+| `-ngl 4` | 4 of 24 layers on GPU | minimal GPU work per token -> minimal power draw while the card is throttling |
+| `-t 2` | 2 threads | CPU does most of the compute now; 2 threads also cap host power |
+| `-b/-ub 128` | small batches | small GPU dispatches, low energy per step |
+
+## 3. The mapping (policy table)
+
+From `config/ebpf-telem.toml`:
+
+| State | Profile | Admission | Governor |
+|---|---|---|---|
+| 0 HEALTHY | full | unlimited | off |
+| 1 CPU_CONTENTION | full | unlimited | pin + contain |
+| 2 VRAM_PRESSURE | reduced | 2 | off |
+| 3 GPU_COMPUTE_CONTENDED | full | 1 | off |
+| 4 THERMAL_THROTTLED | lowpower | 2 | off |
+
+Note the deliberate pattern: **only GPU-rooted states (2, 4) change the
+server profile**, because only GPU-rooted problems are things a server
+configuration can fix. CPU contention gets scheduler levers; GPU SM
+contention gets admission control; everything else stays on the full profile.
+This is the lesson of the v1 postmortem applied: do not restart servers for
+problems the server cannot influence.
+
+## 4. Tuning guide
+
+- **Different model size**: update the profiles' `-ngl`/`-c` so `reduced`
+  still fits the enter threshold's gap, and re-derive `vram_free_enter_mb` as
+  (full profile footprint + ~250 MB margin).
+- **Bigger host CPU**: scale `cpu_runq_enter`/`cpu_runq_exit` with logical
+  CPUs (~1.5x / ~1x core count), and `cpu_governor_cores` to keep at least
+  one physical core for the rest of the system.
+- **False transitions**: raise `enter_dwell_cycles` or widen the hysteresis
+  gap before touching thresholds - noise rejection is the dwell timer's job.
+- **False thermal trips on weird drivers**: drop the clock-fraction trigger
+  (`thermal_clock_frac = 0`) and rely on throttle bits + temperature.

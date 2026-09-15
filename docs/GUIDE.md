@@ -5,9 +5,12 @@ flows from hardware to a serving decision, and where to look when you want to
 verify or debug something. Read it top to bottom; every claim maps to a real
 file or command.
 
-Related docs: [ARCHITECTURE.md](ARCHITECTURE.md) (design rationale),
-[INTERFACES.md](INTERFACES.md) (exact contracts), [METHODOLOGY.md](METHODOLOGY.md)
-(benchmark protocol), [RESULTS.md](RESULTS.md) (measured outcomes).
+Related docs: [CONTROLLER.md](CONTROLLER.md) (controller + governor in
+detail), [STATES_AND_PROFILES.md](STATES_AND_PROFILES.md) (state definitions,
+profile parameters, reasoning), [ARCHITECTURE.md](ARCHITECTURE.md) (design
+rationale), [INTERFACES.md](INTERFACES.md) (exact contracts),
+[METHODOLOGY.md](METHODOLOGY.md) (benchmark protocol),
+[RESULTS.md](RESULTS.md) (measured outcomes).
 
 ---
 
@@ -236,7 +239,9 @@ controller's action log).
 bash scripts/setup.sh          # build: eBPF probe, daemon, noise tools; checks llama-server + model
 sudo setcap cap_bpf,cap_perfmon+ep daemon/ebpf-telem-daemon   # optional: full eBPF/LLC metrics
 
-bash scripts/demo.sh           # 2-minute guided tour: healthy -> CPU contention -> VRAM pressure
+bash scripts/demo.sh           # ~4-minute guided demo: each noise phase measures
+                               # STATIC vs ADAPTIVE back-to-back and ends with a
+                               # scoreboard verdict computed from the live numbers
 
 # or by hand, three terminals:
 bash scripts/run_daemon.sh                                  # telemetry daemon

@@ -7,7 +7,10 @@ admission control, CPU affinity, or an instant switch between pre-warmed
 llama-server profiles - with no server restart on the hot path.
 
 > Design docs: [docs/GUIDE.md](docs/GUIDE.md) (end-to-end walkthrough -
-> start here), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what and why),
+> start here), [docs/CONTROLLER.md](docs/CONTROLLER.md) (controller + CPU
+> governor in detail), [docs/STATES_AND_PROFILES.md](docs/STATES_AND_PROFILES.md)
+> (state definitions, profile parameters, reasoning),
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what and why),
 > [docs/INTERFACES.md](docs/INTERFACES.md) (contracts),
 > [docs/METHODOLOGY.md](docs/METHODOLOGY.md) (how claims are measured),
 > [docs/POSTMORTEM_V1.md](docs/POSTMORTEM_V1.md) (why the previous
@@ -24,7 +27,7 @@ bash scripts/setup.sh
 sudo setcap cap_bpf,cap_perfmon+ep daemon/ebpf-telem-daemon
 #    Without this the daemon still works, degraded to /proc + NVML metrics.
 
-# 3. Run the live demo (~3 min, guided, self-cleaning)
+# 3. Run the live demo (~4 min, static vs adaptive per phase + verdict)
 bash scripts/demo.sh
 
 # 4. Or run the components by hand:
