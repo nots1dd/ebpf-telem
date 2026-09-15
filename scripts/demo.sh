@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
-# demo.sh - guided ~3 minute live demo on this machine.
+# demo.sh - guided ~3-4 minute live demo: STATIC vs ADAPTIVE, with a verdict.
 #
 # Usage:
 #   scripts/demo.sh
 #
 # What you will see:
-#   1. Preflight (scripts/setup.sh --check style) - everything needed is there.
-#   2. Daemon + controller start with the real model; the warm pool spawns and
-#      the proxy answers on :8100. A few requests print live tok/s.
-#   3. CPU contention phase: cpu_hog (8 threads, cache mode) starts; watch the
-#      state byte move to 1 (CPU_CONTENTION) and the controller's state_change
-#      records; tok/s under load with the adaptive response active.
-#   4. VRAM pressure phase: gpu_burn grabs 2000 MB; watch the state byte move
-#      to 2 (VRAM_PRESSURE) and the proxy re-point to the reduced pool member -
-#      the service keeps answering where a static full-offload server could
-#      not even start.
-#   5. Everything is cleaned up (also on Ctrl-C).
+#   1. Preflight - everything needed is present.
+#   2. Daemon + controller start with the real model; the warm pool spawns
+#      and the proxy answers on :8100. A healthy baseline is measured.
+#   3. CPU contention, compared: a bare STATIC llama-server under an 8-thread
+#      cache-thrashing hog, then the ADAPTIVE stack under the same hog
+#      (state byte -> 1, server pinned to dedicated cores, hog contained).
+#   4. VRAM pressure, compared: a co-tenant grabs 2000 MB of the 4 GB card.
+#      The STATIC full-offload server cannot (re)start - availability 0.
+#      The ADAPTIVE stack (state byte -> 2) re-points the proxy to the
+#      pre-warmed reduced-offload member and keeps serving.
+#   5. Verdict: a scoreboard per phase plus an overall winner, computed from
+#      the numbers just measured - not hardcoded.
+#
+# The same request mix (2 concurrent clients, 48 tokens each) is used for
+# every arm so the comparison is apples-to-apples.
 #
 # Prerequisites: scripts/setup.sh has been run (daemon, cpu_hog, llama-server,
 # model, controller package, triton-env venv).
@@ -31,7 +35,7 @@ cd "$REPO_ROOT"
 
 for arg in "$@"; do
     case "$arg" in
-        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -40,7 +44,11 @@ SHM=/dev/shm/ebpf-telem-state
 TELEM=results/demo_telemetry.jsonl
 DAEMON_LOG=results/demo_daemon.log
 CTRL_LOG=results/demo_controller.log
+ARMS=results/demo_arms.jsonl
+STATIC_PORT=8130
+PROXY_PORT=8100
 PIDS=()
+STATIC_PID=""
 
 step() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
 note() { printf '   %s\n' "$1"; }
@@ -66,24 +74,84 @@ state_byte() {
     if [ -r "$SHM" ]; then od -An -tu1 "$SHM" | tr -d ' \n'; else echo "?"; fi
 }
 
-bench_requests() {  # $1 = seconds, $2 = label
-    python3 - "$1" <<'PY'
-import sys
+wait_state() {  # $1 = wanted state, $2 = timeout s -> 0 if reached
+    python3 - "$SHM" "$1" "$2" <<'PY'
+import sys, time
+path, want, timeout = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+deadline = time.monotonic() + timeout
+while time.monotonic() < deadline:
+    try:
+        with open(path, "rb") as f:
+            if f.read(1)[0] == want:
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(0.2)
+sys.exit(1)
+PY
+}
+
+bench() {  # $1 = port, $2 = seconds, $3 = label (recorded for the verdict)
+    python3 - "$1" "$2" "$3" "$ARMS" <<'PY'
+import json, sys
 from benchmarks import harness, stats
-gen = harness.LoadGenerator("http://127.0.0.1:8100", duration_s=float(sys.argv[1]),
+port, seconds, label, arms_path = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+gen = harness.LoadGenerator(f"http://127.0.0.1:{port}", duration_s=seconds,
                             concurrency=2, n_predict=48)
 out = gen.run()
 s = stats.summarize_arm(out["samples"])
 tok = f"{s['mean_tok_s']:.1f}" if s["mean_tok_s"] is not None else "-"
 p50 = f"{s['p50_latency_ms']:.0f}" if s["p50_latency_ms"] is not None else "-"
-print(f"   -> n={s['n']} availability={s['availability']:.2f} "
+print(f"   -> {label}: n={s['n']} availability={s['availability']:.2f} "
       f"mean_tok/s={tok} P50={p50}ms")
+with open(arms_path, "a") as f:
+    f.write(json.dumps({"label": label, "n": s["n"],
+                        "availability": s["availability"],
+                        "tok_s": s["mean_tok_s"],
+                        "p50_ms": s["p50_latency_ms"]}) + "\n")
 PY
 }
 
-mkdir -p results
+start_controller() {
+    python3 -m controller.controller --config config/ebpf-telem.toml \
+        >"$CTRL_LOG" 2>&1 &
+    PIDS+=($!)
+    python3 - <<PY
+import sys
+from benchmarks import harness
+if not harness.wait_health("http://127.0.0.1:$PROXY_PORT", timeout_s=90.0):
+    sys.exit("proxy did not become healthy; see $CTRL_LOG")
+print("   proxy healthy (warm pool up: full :8110, reduced :8111, lowpower :8112)")
+PY
+}
 
-step "1/5 preflight"
+stop_controller() {
+    local pid="${PIDS[-1]}"
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    unset 'PIDS[-1]'
+    python3 - <<PY
+from benchmarks import harness
+harness.wait_port_free($PROXY_PORT, timeout_s=15.0)
+PY
+}
+
+start_hog() {
+    benchmarks/noise/cpu_hog --threads 8 --mode cache --size-mb 64 --duration 0 &
+    PIDS+=($!)
+}
+
+stop_noise() {
+    local pid="${PIDS[-1]}"
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    unset 'PIDS[-1]'
+}
+
+mkdir -p results
+rm -f "$ARMS"
+
+step "1/6 preflight"
 missing=0
 for f in daemon/ebpf-telem-daemon benchmarks/noise/cpu_hog \
          llama.cpp/build/bin/llama-server qwen2.5-0.5b-instruct-q8_0.gguf \
@@ -96,58 +164,153 @@ if [ "$missing" -ne 0 ]; then
     exit 1
 fi
 
-step "2/5 start daemon + controller (warm pool, proxy :8100)"
-note "watch: controller log lines with '\"event\":\"state_change\"'"
+step "2/6 start daemon + adaptive stack; healthy baseline"
 note "watch: the state byte at $SHM (0=HEALTHY 1=CPU 2=VRAM 3=GPU 4=THERMAL)"
 rm -f "$SHM" "$TELEM"
 daemon/ebpf-telem-daemon --shm-path "$SHM" --telemetry-out "$TELEM" \
     >"$DAEMON_LOG" 2>&1 &
 PIDS+=($!)
-python3 -m controller.controller --config config/ebpf-telem.toml \
-    >"$CTRL_LOG" 2>&1 &
-PIDS+=($!)
-note "waiting for the proxy to become healthy (pool spawn takes ~seconds)..."
-python3 - <<'PY'
+start_controller
+note "baseline state byte: $(state_byte)"
+bench $PROXY_PORT 8 baseline
+
+step "3/6 CPU contention: STATIC vs ADAPTIVE (8-thread cache-thrash hog)"
+note "expected: state byte -> 1 (CPU_CONTENTION) in the adaptive arm;"
+note "          controller pins the server to 3 cores, contains the hog."
+
+# STATIC arm: bare llama-server, no controller running, hog active.
+stop_controller
+note "starting bare static server on :$STATIC_PORT (no controller)..."
+llama.cpp/build/bin/llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf \
+    --port $STATIC_PORT -ngl 999 -fa on -c 2048 -t 4 \
+    >results/demo_static_server.log 2>&1 &
+STATIC_PID=$!
+PIDS+=($STATIC_PID)
+python3 - <<PY
 import sys
 from benchmarks import harness
-if not harness.wait_health("http://127.0.0.1:8100", timeout_s=60.0):
-    sys.exit("proxy did not become healthy; see results/demo_controller.log")
-print("   proxy healthy")
+if not harness.wait_health("http://127.0.0.1:$STATIC_PORT", timeout_s=60.0):
+    sys.exit("static server did not start; see results/demo_static_server.log")
 PY
-note "baseline state byte: $(state_byte)"
-bench_requests 8 "baseline"
+start_hog
+sleep 8   # let the hog fully load the machine
+bench $STATIC_PORT 12 cpu_static
+stop_noise
+sleep 5   # let the machine recover
 
-step "3/5 CPU contention phase (cpu_hog: 8 threads, cache mode, ~40 s)"
-note "watch: state byte -> 1 (CPU_CONTENTION); controller pins the server"
-note "       to the least-loaded cores"
-benchmarks/noise/cpu_hog --threads 8 --mode cache --size-mb 64 --duration 0 &
-PIDS+=($!)
-sleep 15
-note "state byte under load: $(state_byte)"
-grep -h state_change "$CTRL_LOG" | tail -3 | sed 's/^/   ctrl: /' || true
-bench_requests 15 "cpu_contention"
-kill "${PIDS[-1]}" 2>/dev/null || true
-wait "${PIDS[-1]}" 2>/dev/null || true
-unset 'PIDS[-1]'
-note "cpu_hog stopped; state byte: $(state_byte)"
+# ADAPTIVE arm: controller + warm pool back up, same hog.
+note "restarting adaptive stack for the adaptive arm..."
+start_controller
+start_hog
+sleep 8
+if wait_state 1 10; then note "state byte: 1 (CPU_CONTENTION) - detected"; else note "state byte: $(state_byte) (expected 1; continuing)"; fi
+grep -h state_change "$CTRL_LOG" | tail -2 | sed 's/^/   ctrl: /' || true
+bench $PROXY_PORT 12 cpu_adaptive
+stop_noise
+sleep 5
 
-step "4/5 VRAM pressure phase (gpu_burn holds 2000 MB, ~40 s)"
-note "watch: state byte -> 2 (VRAM_PRESSURE); proxy re-points to the"
-note "       reduced pool member and keeps serving. A static full-offload"
-note "       server cannot even start in this condition."
-triton-env/bin/python benchmarks/noise/gpu_burn.py --vram-mb 2000 \
-    --duration 0 &
+step "4/6 VRAM pressure: STATIC vs ADAPTIVE (co-tenant grabs 2000 MB)"
+note "expected: static full-offload server cannot (re)start (needs ~635 MB,"
+note "          ~540 MB free); adaptive re-points to the reduced member."
+# kill the static server first: the point is that it cannot come back.
+kill "$STATIC_PID" 2>/dev/null || true
+wait "$STATIC_PID" 2>/dev/null || true
+PIDS=("${PIDS[@]/$STATIC_PID}")
+python3 - <<PY
+from benchmarks import harness
+harness.wait_port_free($STATIC_PORT, timeout_s=15.0)
+PY
+triton-env/bin/python benchmarks/noise/gpu_burn.py --vram-mb 2000 --duration 0 \
+    >results/demo_gpu_burn.log 2>&1 &
 PIDS+=($!)
-sleep 15
+sleep 8   # let the burn grab and hold the VRAM
 note "state byte under pressure: $(state_byte)"
-grep -h state_change "$CTRL_LOG" | tail -3 | sed 's/^/   ctrl: /' || true
-bench_requests 15 "vram_pressure"
-kill "${PIDS[-1]}" 2>/dev/null || true
-wait "${PIDS[-1]}" 2>/dev/null || true
-unset 'PIDS[-1]'
-note "gpu_burn stopped; state byte: $(state_byte)"
 
-step "5/5 summary"
+# STATIC arm: try to start the full-offload server under pressure.
+note "attempting to start the static full-offload server under pressure..."
+llama.cpp/build/bin/llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf \
+    --port $STATIC_PORT -ngl 999 -fa on -c 2048 -t 4 \
+    >results/demo_static_server2.log 2>&1 &
+STATIC_PID=$!
+PIDS+=($STATIC_PID)
+python3 - "$ARMS" <<'PY'
+import json, sys
+from benchmarks import harness
+arms_path = sys.argv[1]
+ok = harness.wait_health("http://127.0.0.1:8130", timeout_s=20.0)
+rec = {"label": "vram_static", "n": 0, "availability": 0.0, "tok_s": None, "p50_ms": None}
+if ok:
+    rec.update(availability=1.0)
+    print("   -> vram_static: server unexpectedly started (VRAM was not tight enough)")
+else:
+    print("   -> vram_static: server failed to start (CUDA out of memory) - availability 0.00")
+with open(arms_path, "a") as f:
+    f.write(json.dumps(rec) + "\n")
+PY
+kill "$STATIC_PID" 2>/dev/null || true
+wait "$STATIC_PID" 2>/dev/null || true
+PIDS=("${PIDS[@]/$STATIC_PID}")
+
+# ADAPTIVE arm: the same pressure, through the proxy.
+if wait_state 2 10; then note "state byte: 2 (VRAM_PRESSURE) - detected"; else note "state byte: $(state_byte) (expected 2; continuing)"; fi
+grep -h state_change "$CTRL_LOG" | tail -2 | sed 's/^/   ctrl: /' || true
+bench $PROXY_PORT 12 vram_adaptive
+stop_noise
+sleep 3
+
+step "5/6 verdict"
+python3 - "$ARMS" <<'PY'
+import json, sys
+arms = {}
+for line in open(sys.argv[1]):
+    r = json.loads(line)
+    arms[r["label"]] = r
+
+def fmt(r):
+    tok = f"{r['tok_s']:.1f} tok/s" if r["tok_s"] is not None else "-"
+    return f"{tok:>13}  avail={r['availability']:.2f}"
+
+print()
+print("   phase                STATIC                  ADAPTIVE                 winner")
+print("   " + "-" * 82)
+winners = []
+base = arms.get("baseline")
+if base:
+    print(f"   baseline (no noise)    {'-':>13}  {'':18}{fmt(base):24}  (adaptive stack at full speed)")
+for phase, s_label, a_label in [("CPU contention", "cpu_static", "cpu_adaptive"),
+                                ("VRAM pressure", "vram_static", "vram_adaptive")]:
+    s, a = arms.get(s_label), arms.get(a_label)
+    if not s or not a:
+        continue
+    s_tok, a_tok = s["tok_s"], a["tok_s"]
+    if s["availability"] < 0.1 and a["availability"] > 0.9:
+        w = "ADAPTIVE (static could not serve at all)"
+    elif s_tok and a_tok and a_tok > s_tok * 1.05:
+        w = "ADAPTIVE"
+    elif s_tok and a_tok and s_tok > a_tok * 1.05:
+        w = "static"
+    else:
+        w = "tie (within 5%)"
+    winners.append(w.startswith("ADAPTIVE"))
+    print(f"   {phase:<22}{fmt(s):24}{fmt(a):24}  {w}")
+print()
+n_adapt = sum(winners)
+if n_adapt == len(winners) and winners:
+    print("   OVERALL: ADAPTIVE wins every contested phase.")
+elif n_adapt > 0:
+    print(f"   OVERALL: ADAPTIVE wins {n_adapt}/{len(winners)} contested phases.")
+else:
+    print("   OVERALL: no adaptive win this run - check results/demo_*.log.")
+print()
+print("   Reading the result: the adaptive system cannot make a healthy GPU")
+print("   faster (nothing can), and CPU-side levers are at best a tie for a")
+print("   GPU-bound model. It wins where the hardware state itself is the")
+print("   failure mode: a co-tenant eating VRAM turns 'service is DOWN' into")
+print("   'service runs slower'. That is the point of telemetry-guided")
+print("   adaptation on constrained devices. Full evidence: docs/RESULTS.md")
+PY
+
+step "6/6 summary"
 note "state transitions seen by the daemon:"
 python3 - "$TELEM" <<'PY'
 import sys
@@ -158,4 +321,5 @@ print(f"   transitions={t['transitions']} peak_temp={t['peak_temp_c']}C "
 PY
 note "controller state_change records: $CTRL_LOG"
 note "daemon telemetry: $TELEM"
+note "per-arm measurements: $ARMS"
 note "demo complete; cleaning up."
