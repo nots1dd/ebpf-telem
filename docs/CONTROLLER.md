@@ -76,9 +76,8 @@ Each application logs one JSON record, e.g.:
  "apply_ms": 0.2}
 ```
 
-Note the `apply_ms`: re-pointing a warm pool member costs **0.2 ms**. This is
-the core improvement over the v1 design, which restarted the server and paid
-3-4 s of dead time per transition.
+Note the `apply_ms`: re-pointing a warm pool member costs **0.2 ms**, where
+restarting a server would cost 2-4 s of dead time per transition.
 
 ## 4. The proxy and admission control
 

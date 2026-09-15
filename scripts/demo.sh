@@ -6,16 +6,18 @@
 #
 # What you will see:
 #   1. Preflight - everything needed is present.
-#   2. Daemon + controller start with the real model; the warm pool spawns
+#   2. Hardware - host (OS, kernel, CPU, RAM) and GPU (model, VRAM, driver,
+#      clocks, power limit) as detected on this machine.
+#   3. Daemon + controller start with the real model; the warm pool spawns
 #      and the proxy answers on :8100. A healthy baseline is measured.
-#   3. CPU contention, compared: a bare STATIC llama-server under an 8-thread
+#   4. CPU contention, compared: a bare STATIC llama-server under an 8-thread
 #      cache-thrashing hog, then the ADAPTIVE stack under the same hog
 #      (state byte -> 1, server pinned to dedicated cores, hog contained).
-#   4. VRAM pressure, compared: a co-tenant grabs 2000 MB of the 4 GB card.
+#   5. VRAM pressure, compared: a co-tenant grabs 2000 MB of the 4 GB card.
 #      The STATIC full-offload server cannot (re)start - availability 0.
 #      The ADAPTIVE stack (state byte -> 2) re-points the proxy to the
 #      pre-warmed reduced-offload member and keeps serving.
-#   5. Verdict: a scoreboard per phase plus an overall winner, computed from
+#   6. Verdict: a scoreboard per phase plus an overall winner, computed from
 #      the numbers just measured - not hardcoded.
 #
 # The same request mix (2 concurrent clients, 48 tokens each) is used for
@@ -35,7 +37,7 @@ cd "$REPO_ROOT"
 
 for arg in "$@"; do
     case "$arg" in
-        -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -154,10 +156,27 @@ stop_noise() {
     NOISE_PID=""
 }
 
+hw_info() {
+    note "host:"
+    note "  os:      $(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -s) (kernel $(uname -r), $(uname -m))"
+    note "  cpu:     $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
+    note "  cores:   $(nproc) logical / $(grep '^core id' /proc/cpuinfo | sort -u | wc -l) physical, $(getconf _NPROCESSORS_ONLN) online"
+    note "  ram:     $(free -m | awk '/^Mem:/ {printf "%d MiB total, %d MiB available", $2, $7}')"
+    note "gpu:"
+    nvidia-smi --query-gpu=name,memory.total,driver_version,clocks.max.sm,clocks.max.memory,power.limit,pcie.link.gen.current,temperature.gpu \
+        --format=csv,noheader 2>/dev/null | \
+    while IFS=',' read -r name mem drv smclk memclk pwr pcie temp; do
+        note "  model:   $name ($mem VRAM)"
+        note "  driver:  $drv"
+        note "  clocks:  max SM $(echo $smclk), max mem $(echo $memclk), current temp $(echo $temp) C"
+        note "  power:   limit $(echo $pwr), PCIe gen $(echo $pcie)"
+    done
+}
+
 mkdir -p results
 rm -f "$ARMS"
 
-step "1/6 preflight"
+step "1/7 preflight"
 missing=0
 for f in daemon/ebpf-telem-daemon benchmarks/noise/cpu_hog \
          llama.cpp/build/bin/llama-server qwen2.5-0.5b-instruct-q8_0.gguf \
@@ -170,7 +189,10 @@ if [ "$missing" -ne 0 ]; then
     exit 1
 fi
 
-step "2/6 start daemon + adaptive stack; healthy baseline"
+step "2/7 hardware"
+hw_info
+
+step "3/7 start daemon + adaptive stack; healthy baseline"
 note "watch: the state byte at $SHM (0=HEALTHY 1=CPU 2=VRAM 3=GPU 4=THERMAL)"
 rm -f "$SHM" "$TELEM"
 daemon/ebpf-telem-daemon --shm-path "$SHM" --telemetry-out "$TELEM" \
@@ -181,7 +203,7 @@ sleep 5   # let the pool-spawn CPU burst settle so the baseline reads HEALTHY
 note "baseline state byte: $(state_byte)"
 bench $PROXY_PORT 8 baseline
 
-step "3/6 CPU contention: STATIC vs ADAPTIVE (8-thread cache-thrash hog)"
+step "4/7 CPU contention: STATIC vs ADAPTIVE (8-thread cache-thrash hog)"
 note "expected: state byte -> 1 (CPU_CONTENTION) in the adaptive arm;"
 note "          controller pins the server to 3 cores, contains the hog."
 
@@ -217,7 +239,7 @@ bench $PROXY_PORT 12 cpu_adaptive
 stop_noise
 sleep 5
 
-step "4/6 VRAM pressure: STATIC vs ADAPTIVE (co-tenant grabs 2000 MB)"
+step "5/7 VRAM pressure: STATIC vs ADAPTIVE (co-tenant grabs 2000 MB)"
 note "expected: static full-offload server cannot (re)start (needs ~635 MB,"
 note "          ~540 MB free); adaptive re-points to the reduced member."
 # kill the static server first: the point is that it cannot come back.
@@ -267,7 +289,7 @@ bench $PROXY_PORT 12 vram_adaptive
 stop_noise
 sleep 3
 
-step "5/6 verdict"
+step "6/7 verdict"
 python3 - "$ARMS" <<'PY'
 import json, sys
 arms = {}
@@ -319,7 +341,7 @@ print("   'service runs slower'. That is the point of telemetry-guided")
 print("   adaptation on constrained devices. Full evidence: docs/RESULTS.md")
 PY
 
-step "6/6 summary"
+step "7/7 summary"
 note "state transitions seen by the daemon:"
 python3 - "$TELEM" <<'PY'
 import sys

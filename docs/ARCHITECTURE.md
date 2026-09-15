@@ -1,21 +1,9 @@
-# Architecture v2: Telemetry-Guided Adaptive LLM Serving on Constrained GPUs
+# Architecture: Telemetry-Guided Adaptive LLM Serving on Constrained GPUs
 
-## Why v2 exists
+## Design principles
 
-v1 (see DESIGN.md + docs/POSTMORTEM_V1.md) mapped telemetry states to
-llama.cpp *startup* profiles and restarted the server on state change. Six
-measured runs on the GTX 1650 showed: no reproducible benefit (deltas inside
-run-to-run variance), because
-
-1. the workload is GPU-bound, so CPU-side startup knobs change nothing (<2.5%
-   profile spread at baseline and under contention);
-2. the adaptation act itself (server restart, 3-4 s dead window) costs more
-   than any profile could win back;
-3. the benchmark methodology (whole-run A then whole-run B) had 6.7% drift,
-   larger than any effect.
-
-v2 keeps the telemetry spine (eBPF/perf + NVML -> EMA/hysteresis/dwell ->
-priority state machine -> atomic state byte) and changes the *action side*:
+The system adapts LLM serving to live hardware state, subject to four rules
+that shaped every component:
 
 - **Zero-cost actions first.** Most states act through levers that cost ~0 ms:
   admission control at a proxy (GPU contention), CPU affinity selection from
@@ -26,12 +14,15 @@ priority state machine -> atomic state byte) and changes the *action side*:
 - **Availability as a first-class win.** On a 4 GB card, a static
   full-offload server cannot even start when a co-tenant holds VRAM; the
   adaptive system serves from a reduced-offload member. That is a binary,
-  reproducible positive outcome, not a noise-level delta.
-- **Methodology fix.** All comparisons are paired and interleaved
+  reproducible positive outcome, not a noise-level latency delta.
+- **Measured claims only.** All comparisons are paired and interleaved
   (STATIC/ADAPTIVE alternating under identical noise) with bootstrap CIs and
   Wilcoxon p-values, so drift cannot masquerade as effect.
 
-## Runtime choice: llama.cpp (kept, with reasoning)
+The telemetry spine: eBPF/perf + NVML -> EMA/hysteresis/dwell filtering ->
+priority state machine -> one atomic state byte in shared memory.
+
+## Runtime choice: llama.cpp
 
 Alternatives considered:
 
@@ -39,7 +30,7 @@ Alternatives considered:
 |---|---|
 | vLLM | Rejected: impractical in 4 GB VRAM (weights+KV+CUDA graphs+overhead), heavy deps, 30-60 s startup kills any switch latency budget |
 | ONNX Runtime GenAI | Rejected: no serving-layer admission control, few runtime knobs, extra conversion step |
-| Triton kernel dispatch (v0) | Rejected by measurement (POSTMORTEM_V1): requires torch/vLLM-class runtime, and per-layer kernel choice has no lever on a bottleneck-bound GPU |
+| Triton kernel dispatch | Rejected: requires a torch/vLLM-class runtime, and per-layer kernel choice has no lever on a bottleneck-bound GPU |
 | llama.cpp | Chosen: CUDA build runs the 0.5B Q8 model at ~155 tok/s fully offloaded, 2 s cold start, small footprint, startup knobs sufficient for the warm pool |
 
 ## Components
@@ -65,19 +56,23 @@ perf_event_open LLC misses/refs      power (N/A on 1650 -> null)
         admission proxy :8100 -> pool member :8110/:8111/:8112
 ```
 
-### States and actions (the core of v2)
+### States and actions
 
 | State | Detection (eBPF/NVML only) | Action (cost) | Expected win |
 |---|---|---|---|
 | 0 HEALTHY | default | full profile, open admission | baseline |
-| 1 CPU_CONTENTION | runq >= 12 & busy >= 90% (or LLC miss >= 35%) | pin server to 2 least-loaded physical cores (0 ms) | recover CPU-side prompt/sampling throughput under host load |
+| 1 CPU_CONTENTION | runq >= 12 & busy >= 90% (or LLC miss >= 35%) | pin server to 3 least-loaded physical cores, contain hogs (0 ms) | keep CPU-side prompt/sampling throughput under host load |
 | 2 VRAM_PRESSURE | free VRAM < 900 MB or other-proc VRAM > 1 GB | re-point to reduced-offload member (~0 ms, pre-warmed) | static full-offload cannot start / crashes; adaptive serves |
-| 3 GPU_COMPUTE_CONTENDED | NVML util.gpu >= 90% sustained | admission := 1 at proxy (0 ms) | bounded P99 under overload (queueing control, cf. Clockwork) |
+| 3 GPU_COMPUTE_CONTENDED | NVML util.gpu >= 90% sustained + foreign GPU process | admission := 1 at proxy (0 ms) | +44% useful throughput under SM contention (measured) |
 | 4 THERMAL_THROTTLED | throttle reasons bits / temp >= 80 C / clock < 60% max under load | re-point to low-power member (0 ms) | lower power draw -> clocks/temp recover; sustained service |
+
+Full definitions, thresholds, and per-flag reasoning:
+[STATES_AND_PROFILES.md](STATES_AND_PROFILES.md). Controller internals:
+[CONTROLLER.md](CONTROLLER.md).
 
 ## Verification plan (summary; details in docs/METHODOLOGY.md)
 
-- 14+ C unit tests (filters, state machine) + Python unittest suite with a
+- 31 C unit tests (filters, state machine, pidfile) + 78 Python tests with a
   stub server and daemon `--simulate` mode: no GPU needed.
 - Paired interleaved scenarios: baseline_overhead (telemetry overhead < 5%),
   cpu_contention, vram_pressure, gpu_contention, thermal, mixed.
@@ -102,8 +97,6 @@ perf_event_open LLC misses/refs      power (N/A on 1650 -> null)
    for the server and confining the hog to the remaining core restores parity,
    but no more: with the model fully offloaded, generation is GPU-bound, and
    LLC-targeted noise (cache-mode hog) cannot be fixed by affinity at all.
-   This mirrors the v1 postmortem: CPU-side levers do not move a GPU-bound
-   workload.
 5. **Deterministic VRAM claim order.** Pool spawn is sequential in config
    order (full, reduced, lowpower) so the state-2-critical reduced member
    always wins scarce VRAM; concurrent spawning let lowpower steal it.

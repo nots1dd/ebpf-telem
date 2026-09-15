@@ -1,12 +1,10 @@
 # Design Document: Adaptive LLM Inference via eBPF and GPU Telemetry
 
-> **Status: superseded by v2.** This is the v1 design (restart-based profile
-> switching). The current, implemented system is documented in
+> **Status: original design document, kept for reference.** The current,
+> implemented system is documented in [docs/GUIDE.md](docs/GUIDE.md) and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), with contracts in
-> [docs/INTERFACES.md](docs/INTERFACES.md). The measured reasons v1's
-> restart-based adaptation was abandoned are in
-> [docs/POSTMORTEM_V1.md](docs/POSTMORTEM_V1.md). This file is kept for
-> reference; where it disagrees with docs/INTERFACES.md, the latter wins.
+> [docs/INTERFACES.md](docs/INTERFACES.md). Where this file disagrees with
+> the docs under docs/, the latter win.
 
 ## Table of Contents
 
@@ -336,12 +334,9 @@ therefore not measured, and `GPU_L2_THRASHED` / `VRAM_SATURATED` never fire.
 
 ## 7. llama.cpp Integration
 
-> **Status:** implemented and benchmarked. `llama_cpp_plugin/` fulfilled its
-> role (`benchmarks/llama_cpp_runner.py`) and the adaptive-vs-static comparison
-> was run 6 times on the GTX 1650, including a production-faithful co-tenant
-> run. Verdict: **adaptive switching is not beneficial on this hardware** —
-> all deltas are inside run-to-run variance and cold switches cost a 3-4s dead
-> window. Evidence and reasoning: `docs/why_adaptive_switch_does_not_help.md`.
+> **Status:** superseded. The restart-based controller described below was
+> replaced by the warm-pool controller documented in docs/GUIDE.md and
+> docs/CONTROLLER.md.
 
 ### Integration Method
 

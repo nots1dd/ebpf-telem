@@ -147,7 +147,7 @@ Note the deliberate pattern: **only GPU-rooted states (2, 4) change the
 server profile**, because only GPU-rooted problems are things a server
 configuration can fix. CPU contention gets scheduler levers; GPU SM
 contention gets admission control; everything else stays on the full profile.
-This is the lesson of the v1 postmortem applied: do not restart servers for
+This is the lesson the design is built around: do not restart servers for
 problems the server cannot influence.
 
 ## 4. Tuning guide

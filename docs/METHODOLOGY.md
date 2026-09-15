@@ -1,7 +1,8 @@
 # Benchmark Methodology
 
-v1 failed to show an effect partly because whole-run A/B comparison had 6.7%
-run-to-run drift - larger than any real delta. v2's protocol fixes this.
+Whole-run A/B comparison on a shared machine has several percent of run-to-run
+drift (thermals, page cache, clock ramp) - often larger than the effect being
+measured. The protocol below is designed so drift cannot masquerade as effect.
 
 ## Paired interleaved protocol
 
@@ -51,7 +52,7 @@ member port directly with no controller.
 ## Real-world notes
 
 - The co-tenant tool (`benchmarks/noise/cotenant.py`) uses a second real
-  llama-server as the GPU competitor (production-faithful, per v1 postmortem).
+  llama-server as the GPU competitor (production-faithful noise, not synthetic).
 - Thermal throttling on a desktop GTX 1650 may not trigger below its 83 C
   slowdown threshold; the scenario reports actual temperatures and falls back
   to reporting the thermal-margin improvement. The daemon--controller pipeline

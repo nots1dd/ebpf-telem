@@ -1,4 +1,4 @@
-# Interfaces Contract (v2)
+# Interfaces Contract
 
 Single source of truth for cross-component contracts. Every component (daemon,
 controller, benchmarks, tests) MUST code against this file. If a change is

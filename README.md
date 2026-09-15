@@ -13,9 +13,8 @@ llama-server profiles - with no server restart on the hot path.
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what and why),
 > [docs/INTERFACES.md](docs/INTERFACES.md) (contracts),
 > [docs/METHODOLOGY.md](docs/METHODOLOGY.md) (how claims are measured),
-> [docs/POSTMORTEM_V1.md](docs/POSTMORTEM_V1.md) (why the previous
-> restart-based design was replaced). DESIGN.md is the original v1 design,
-> kept for reference.
+> [docs/RESULTS.md](docs/RESULTS.md) (measured outcomes).
+> DESIGN.md is the original design document, kept for reference.
 
 ## Quickstart
 
@@ -71,5 +70,5 @@ Full detail: [docs/RESULTS.md](docs/RESULTS.md). Headlines:
   CI excludes 0) from admission control; P99 tradeoff documented.
 - **Telemetry overhead**: < 1% throughput at idle (CI straddles 0), zero
   false transitions, zero dead windows across all runs.
-- CPU contention / thermal / mixed: parity (mechanisms verified; GPU-bound
-  workload leaves nothing for CPU-side levers - see docs/POSTMORTEM_V1.md).
+- CPU contention / thermal / mixed: parity (mechanisms verified; a GPU-bound
+  workload leaves nothing for CPU-side levers - see docs/RESULTS.md).

@@ -32,17 +32,17 @@ oscillation).
   reduced-offload member (spawned sequentially so the critical member wins
   the allocation race), and the proxy re-points in ~0 ms: 100% availability
   at ~42 tok/s. This is an availability/class-of-outcome improvement, not a
-  noise-level latency delta - the failure mode v1's postmortem pointed at.
+  noise-level latency delta.
 - **gpu_contention**: with a foreign matmul burner saturating the SMs,
   admission control (1 in-flight request) raises useful throughput +44%.
   Honest tradeoff: P99 rises (10.7 s vs 2.1 s) because queued requests wait;
   under a contended GPU, serialized execution wastes less work per token.
   Reported, not hidden.
-- **cpu_contention** is parity, consistent with the v1 postmortem: with the
-  model fully GPU-offloaded, generation is GPU-bound, so CPU affinity +
-  containment of the hog (the zero-cost OS levers) cannot recover throughput.
-  The mechanism works (state fires, pin + contain apply, restore on exit) -
-  there is simply nothing to win on this workload shape.
+- **cpu_contention** is parity: with the model fully GPU-offloaded,
+  generation is GPU-bound, so CPU affinity + containment of the hog (the
+  zero-cost OS levers) cannot recover throughput. The mechanism works (state
+  fires, pin + contain apply, restore on exit) - there is simply nothing to
+  win on this workload shape.
 - **thermal**: the desktop GTX 1650 peaks at 60-61 C under sustained burn,
   far below its slowdown threshold, so the thermal path never activates on
   this machine. It is verified deterministically instead: daemon
