@@ -225,14 +225,19 @@ constrained systems llama.cpp targets.
 - `client.py` -- `LlamaCppClient`, a minimal HTTP client for llama-server
   `/health`, `/completion`, `/props`; parses `timings` for tokens/sec.
 - `controller.py` -- `LlamaCppController`; polls the state byte, and on a
-  *change* terminates and restarts `llama-server` with the profile args for the
-  new state. Tracks `transition_count`, `restart_count`, `current_state`.
+  *change* switches to the pool member whose profile matches the new state.
+  The **budgeted warm pool** (one `llama-server` per state, each on its own
+  port, `warm_budget` concurrent standbys, background pre-warm of likely-next
+  states) re-binds the client to the target member so a transition to an
+  already-warm state costs ~0ms instead of a restart. Cold members are spawned
+  lazily on first visit. Tracks `transition_count`, `restart_count`,
+  `repoint_count`, `current_state`.
 
 **Adaptation unit**: the whole `llama-server` process. llama.cpp exposes engine
-knobs only at startup (`-ngl`, `-t`, `--flash-attn`, `--kv-cache-type`, ...),
-so a state change costs a server restart (~1-3s model reload during which no
-requests are served). That is the central trade-off vs. the old ns-scale
-Triton kernel swap; see `docs/vllm_vs_llamacpp.md`.
+knobs only at startup (`-ngl`, `-t`, `--flash-attn`, `--cache-type-k/v`, ...),
+so a cold profile spawn costs a model load (~1-3s during which no requests are
+served); warm members switch in ~0ms. That is the central trade-off vs. the old
+ns-scale Triton kernel swap; see `docs/vllm_vs_llamacpp.md`.
 
 ---
 
@@ -353,10 +358,12 @@ therefore not measured, and `GPU_L2_THRASHED` / `VRAM_SATURATED` never fire.
 
 ## 7. llama.cpp Integration
 
-> **Status:** shipped. `llama_cpp_plugin/` is implemented (see §3.4 and
-> `docs/llama_cpp_plugin.md`) but the default profiles are heuristic and the
-> adaptive-vs-static benefit is **not yet benchmarked** (`benchmarks/
-> llama_cpp_runner.py` exists to do that).
+> **Status:** implemented and benchmarked. `llama_cpp_plugin/` fulfilled its
+> role (`benchmarks/llama_cpp_runner.py`) and the adaptive-vs-static comparison
+> was run 6 times on the GTX 1650, including a production-faithful co-tenant
+> run. Verdict: **adaptive switching is not beneficial on this hardware** —
+> all deltas are inside run-to-run variance and cold switches cost a 3-4s dead
+> window. Evidence and reasoning: `docs/why_adaptive_switch_does_not_help.md`.
 
 ### Integration Method
 

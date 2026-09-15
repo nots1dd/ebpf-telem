@@ -4,10 +4,14 @@
 
 The llama.cpp plugin replaces the vLLM dispatcher as the consumer of the
 telemetry daemon's shared-memory state byte. It adapts a `llama-server`
-process to the current hardware condition by **restarting it with the
-argument profile for the active `HardwareState`**.
+process to the current hardware condition by switching to the pool member
+whose argument profile matches the active `HardwareState`. A **budgeted warm
+pool** keeps one `llama-server` per state alive (each on its own port), so a
+transition to an already-warm state is a client re-point (~0ms), not a
+restart; cold members spawn lazily on first visit and likely-next states are
+pre-warmed in the background.
 
-Why restart, and not a kernel swap like vLLM, is the subject of
+Why a whole server, and not a kernel swap like vLLM, is the subject of
 `docs/vllm_vs_llamacpp.md`. In short: llama.cpp's kernels are compiled into
 the binary and its performance knobs are startup-only, so the adaptive unit
 is the whole server process.
@@ -54,8 +58,11 @@ The heart of the adaptation logic. Maps each `HardwareState` to a
 | `parallel` | `-np/--parallel` | Concurrent request slots |
 | `n_cpu_moe` | `--n-cpu-moe` | CPU threads for MoE experts |
 
-Default profiles are heuristic and **not yet validated** (see README status).
-They are tunable per machine via a TOML file:
+Default profiles are heuristic. They were benchmarked against an "always
+optimistic" baseline on the GTX 1650 and found **not beneficial** (all 5
+profiles within 2.4% of each other; adaptive switching adds a cold-switch dead
+window) — see `docs/why_adaptive_switch_does_not_help.md`. They remain tunable
+per machine via a TOML file:
 
 ```toml
 # llama_cpp_profiles.toml -- keys are profile names or state names
@@ -88,23 +95,25 @@ controller = LlamaCppController(
     shm_path="/dev/shm/ebpf-telem-state",
 )
 controller.start()          # apply profile for the current SHM state
-controller.run()            # block: poll SHM, restart on state change
+controller.run()            # block: poll SHM, switch pool member on state change
 ```
 
-Flow on a state transition:
+The controller keeps a budgeted warm pool (one `llama-server` per state, each
+on its own `port + int(state)`). Flow on a state transition:
 
 ```
 SHM byte changed -> controller reads new state
-                 -> profile = profiles[new_state]
-                 -> terminate old llama-server
-                 -> spawn llama-server with profile.to_args(model, host, port)
-                 -> wait for /health (startup_timeout)
+                 -> pool[state] alive? yes -> re-bind client to it (~0ms)
+                 -> no -> spawn llama-server with profile.to_args(model, host, port)
+                 -> wait for /health (startup_timeout), evict LRU if over budget
+                 -> pre-warm likely-next states in the background
 ```
 
-The controller tracks `transition_count` and `restart_count` and exposes
-`wait_state(state)` for tests/benchmarks to synchronize on simulated writes.
-`run()` takes a `threading.Event` so it can be stopped cleanly; the benchmark
-suite drives it in a daemon thread.
+The controller tracks `transition_count`, `restart_count` (cold spawns),
+`repoint_count` (warm re-binds), and `pool_status()`; `wait_state(state)` lets
+tests/benchmarks synchronize on simulated writes. `run()` takes a
+`threading.Event` so it can be stopped cleanly; the benchmark suite drives it
+in a daemon thread.
 
 ## Standalone usage (without the daemon)
 
@@ -121,7 +130,7 @@ stop = threading.Event()
 threading.Thread(target=controller.run, args=(stop,), daemon=True).start()
 
 writer = ShmWriter(controller.shm_path)
-writer.write_state(HardwareState.GPU_THERMAL_THROTTLED)   # controller restarts
+writer.write_state(HardwareState.GPU_THERMAL_THROTTLED)   # controller switches
 controller.wait_state(HardwareState.GPU_THERMAL_THROTTLED)
 # ... serve requests ...
 writer.write_state(HardwareState.OPTIMISTIC)

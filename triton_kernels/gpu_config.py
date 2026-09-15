@@ -13,7 +13,6 @@ import torch
 from dataclasses import dataclass
 from typing import Dict, Tuple, Optional
 
-
 @dataclass
 class GpuProperties:
     shared_mem_per_sm: int      # bytes

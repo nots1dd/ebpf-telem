@@ -17,7 +17,8 @@ vLLM cannot. The daemon is unchanged; only the consumer moved. See
 > guarantee of behavior — verify before trusting. The current state works on a
 > single NVIDIA GPU (developed against a GTX 1650 / Turing) and has passed its
 > unit tests and benchmark suite, but the adaptive **llama.cpp** profile
-> switching has NOT been proven to beat a fixed profile yet.
+> switching has **validated as not beneficial** on the target GTX 1650 — see
+> `docs/why_adaptive_switch_does_not_help.md` for the evidence and reasoning.
 
 ## What it does today
 
@@ -44,8 +45,10 @@ vLLM cannot. The daemon is unchanged; only the consumer moved. See
   (`lseek` + `write` + `fsync`), read via `mmap` by consumers.
 - **Consumer** — `llama_cpp_plugin/` maps each state to a `llama-server`
   argument profile (offload depth, CPU threads, flash-attn, KV cache type,
-  batch size, priority) and restarts the server with the matching profile on a
-  state change. Python standard library only; no torch, no triton.
+  batch size, priority). It keeps a **budgeted warm pool** of `llama-server`
+  instances (one per state, each on its own port) and switches imports by
+  re-pointing its client instead of restarting the server, so re-visiting a
+  state costs ~0ms. Python standard library only; no torch, no triton.
 - **Legacy Triton portfolio** (`triton_kernels/`) — the five FlashAttention
   kernels from the old vLLM integration, retained for reference and for the
   legacy benchmark suite. Not on the runtime path.
@@ -184,10 +187,14 @@ separate and GPU-aware, but only relevant to the old kernel suite.)
   measured, so `GPU_L2_THRASHED` and `VRAM_SATURATED` can never activate on any
   GPU. The daemon currently decides between `OPTIMISTIC`,
   `CPU_CACHE_STARVED`, and `GPU_THERMAL_THROTTLED` only.
-- **llama.cpp adaptation is coarse and unproven.** A state change restarts
-  `llama-server` (~1-3s model reload, no requests served meanwhile). The
-  default profiles in `llama_cpp_plugin/profiles.py` are heuristic guesses and
-  have not been benchmarked against an "always optimistic" baseline.
+- **llama.cpp adaptation is coarse and validated as not beneficial.** A cold
+  state change restarts `llama-server` (~3-4s model reload, no requests served
+  meanwhile); warm re-visits re-bind in ~0ms. Six full benchmark runs (including
+  a production-faithful co-tenant run where a real second `llama-server` holds
+  GPU VRAM) showed the adaptive P99 delta is always inside run-to-run variance
+  (±6.7%), and the cold-switch dead window strictly hurts real requests. All 5
+  default profiles land within 2.4% of each other at baseline. See
+  `docs/why_adaptive_switch_does_not_help.md`.
 - **Single GPU.** One device (index 0 by default); no multi-GPU or MIG
   awareness.
 - **Thermal-only GPU decisions.** No power-cap / voltage-based throttling
@@ -198,7 +205,8 @@ separate and GPU-aware, but only relevant to the old kernel suite.)
   daemon silently degrades to the perf-counter backend.
 - **Legacy Triton win unproven.** On the GTX 1650 the legacy benchmark showed
   the "optimistic" kernel is not always the fastest, and the measured P50s are
-  poor. The llama.cpp profile-switching hypothesis is similarly unvalidated.
+  poor. The llama.cpp profile-switching hypothesis was later benchmarked and
+  confirmed not beneficial on this hardware (see the co-tenant analysis doc).
 - **Config heuristics are heuristic.** Both `gpu_config.py` (legacy Triton
   tile math) and `profiles.py` (llama.cpp args) derive settings from hardware
   numbers but have not been validated on more than one GPU.

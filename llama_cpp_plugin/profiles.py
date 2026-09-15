@@ -57,7 +57,8 @@ class LlamaCppProfile:
     mmap: Optional[bool] = None
     # `--mlock` -- pin weights in RAM
     mlock: bool = False
-    # `--cache-type-k/v` (or `--kv-cache-type`) -- "f16" | "q8_0" | ...
+    # `--cache-type-k` / `--cache-type-v` -- "f16" | "q8_0" | ...
+    # (the legacy `--kv-cache-type` flag was removed from llama-server)
     kv_cache_type: Optional[str] = None
     # `--prio` -- 0 (normal) .. 3 (realtime)
     priority: Optional[int] = None
@@ -104,7 +105,8 @@ class LlamaCppProfile:
         if self.mlock:
             args.append("--mlock")
         if self.kv_cache_type:
-            args += ["--kv-cache-type", self.kv_cache_type]
+            args += ["--cache-type-k", self.kv_cache_type]
+            args += ["--cache-type-v", self.kv_cache_type]
         if self.priority is not None:
             args += ["--prio", str(self.priority)]
         if self.parallel:
@@ -167,13 +169,16 @@ def default_profiles(cpu_cores: Optional[int] = None) -> Dict[HardwareState, Lla
         HardwareState.VRAM_SATURATED: LlamaCppProfile(
             name="vram_saturated",
             flash_attn="on",
-            n_gpu_layers=max(1, OFFLOAD_ALL // 2),
-            threads=half,
+            n_gpu_layers=OFFLOAD_ALL,
+            threads=cores,
+            ctx_size=4096,
             ubatch_size=256,
             kv_cache_type="q8_0",
-            rationale="Inert (daemon CUPTI is a stub). Would offload fewer "
-                      "layers, quantize the KV cache, and shrink ubatch to "
-                      "cut VRAM/DRAM bandwidth demand.",
+            rationale="VRAM pressure: keep full offload and CPU threads (decode "
+                      "is GPU-bound) but shrink the KV cache -- the only part of "
+                      "a fully-offloaded server that is actually negotiable -- "
+                      "via a small ctx and q8 KV cache, so the server leaves "
+                      "memory for other tenants without losing throughput.",
         ),
         HardwareState.GPU_THERMAL_THROTTLED: LlamaCppProfile(
             name="thermal",

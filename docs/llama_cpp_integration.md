@@ -6,25 +6,28 @@ you are migrating from the old vLLM design, read
 `docs/vllm_vs_llamacpp.md` first for the structural differences.
 
 > **Status:** the code this guide describes (`llama_cpp_plugin/`) exists and
-> is exercised by `benchmarks/llama_cpp_runner.py`. What is NOT yet proven is
-> whether the default state->profile mapping beats "always optimistic" under
-> real noise -- see the README status caveat.
+> is exercised by `benchmarks/llama_cpp_runner.py`. The default state->profile
+> mapping has been benchmarked against "always optimistic" on a GTX 1650
+> (6 full runs, incl. a co-tenant run) and **does not beat it** — see
+> `docs/why_adaptive_switch_does_not_help.md`.
 
 ## How It Works
 
 ```
-Telemetry daemon (C)                 llama.cpp (llama-server)
-  eBPF + NVML sensing        +-->     spawn/restart with profile args
+Telemetry daemon (C)                 llama.cpp pool (one llama-server per state)
+  eBPF + NVML sensing        +-->     activate pool member (profile args at spawn)
   state machine              |
   writes 1-byte SHM atom ----+-->  LlamaCppController (Python)
-                                        ^
-        SHM byte 0-4 --restart server with profiles[state] args
+                                         ^
+       SHM byte 0-4 --activate member for state; warm members re-point in ~0ms
 ```
 
-`llama-server` is the inference engine. The controller reads the SHM byte and
-restarts `llama-server` with the argument profile for the active state.
-Between transitions the server is a plain, unmodified `llama-server` speaking
-the OpenAI-compatible API on a fixed host/port.
+`llama-server` is the inference engine. The controller keeps a **budgeted warm
+pool** -- one `llama-server` per `HardwareState`, each on its own port -- and
+reads the SHM byte to switch to the member whose profile matches the active
+state. A transition to an already-warm member re-binds the controller's client
+in ~0ms; a cold member is spawned on first visit (~1-3s model load) and
+likely-next states are pre-warmed in the background.
 
 ## Prerequisites
 
@@ -98,16 +101,18 @@ controller = LlamaCppController(
 stop = threading.Event()
 threading.Thread(target=controller.run, args=(stop,), daemon=True).start()
 
-# ... your inference loop can now call the OpenAI-compatible API at
-#     http://127.0.0.1:8080 ... the controller restarts the server
-#     with the matching profile whenever the daemon's state changes.
+# ... your inference loop can now call the OpenAI-compatible API through
+#     controller.client -- it always points at the active pool member, so
+#     clients never re-target. (A fixed public endpoint can be added as a
+#     tiny proxy in front of the pool.)
 
 # on shutdown:
 stop.set()
 controller.shutdown()
 ```
 
-The host/port is fixed across restarts, so clients never re-target.
+The active pool member answers on its own port; the controller's `client`
+always targets the active member, so clients never re-target.
 
 ## Step 5: Verify it works
 
@@ -124,8 +129,8 @@ curl http://127.0.0.1:8080/completion \
 Watch the controller log for transitions:
 
 ```
-INFO: Applying profile cpu_starved for state CPU_CACHE_STARVED (transition 1)
-INFO: llama-server restarted with profile cpu_starved; state=CPU_CACHE_STARVED
+INFO: activated profile cpu_starved for state CPU_CACHE_STARVED (transition 3, warm repoint)
+INFO: pre-warmed GPU_L2_THRASHED profile l2_thrashed on port 8082
 ```
 
 ## Which models work
@@ -144,6 +149,27 @@ bash scripts/run_llama_cpp_benchmark.sh /path/to/llama-server /path/to/model.ggu
 This starts the daemon, drives `benchmarks/llama_cpp_runner.py` (which
 simulates state transitions via SHM), and writes results to
 `results/llamacpp_benchmark_<ts>.json`.
+
+### Co-tenant mode (production-faithful contention)
+
+The default benchmark uses synthetic torch noise (VRAM fill / thermal loops)
+for the `vram_saturation` and `thermal_stress` scenarios. For a realistic
+shared-GPU scenario, launch a real second `llama-server` as a co-tenant that
+holds full GPU offload and runs sustained completions while the benchmark runs:
+
+```bash
+python -m benchmarks.llama_cpp_runner \
+  --server /path/to/llama-server \
+  --model /path/to/model.gguf \
+  --co-tenant-server /path/to/llama-server \
+  --co-tenant-model /path/to/model.gguf \
+  --output results/llamacpp_cotenant.json \
+  --num-iterations 10 --num-warmup 2 --warm-budget 2
+```
+
+The co-tenant replaces torch noise in the noise scenarios; results include its
+completion/error counts. This is the mode used for the final verdict in
+`docs/why_adaptive_switch_does_not_help.md`.
 
 ## Tuning
 
