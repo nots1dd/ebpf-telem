@@ -1,16 +1,20 @@
-#ifndef EBPF_TELEM_SHM_H
-#define EBPF_TELEM_SHM_H
+#ifndef SHM_H
+#define SHM_H
 
-#include "state_machine.h"
-
+/*
+ * Shared-memory state byte, docs/INTERFACES.md section 2: exactly 1 byte at
+ * --shm-path (default /dev/shm/ebpf-telem-state), values 0-4. Created with
+ * O_CREAT|O_RDWR 0644, ftruncate(1), mmap MAP_SHARED. Writes are single-byte
+ * stores (atomic on x86). Initial value 0.
+ */
 typedef struct
 {
-  int   fd;
-  char* path;
-} shm_writer;
+  int                     fd;
+  volatile unsigned char* byte;
+} shm_t;
 
-int  shm_writer_open(shm_writer* w, const char* path);
-int  shm_writer_write(shm_writer* w, hardware_state state);
-void shm_writer_close(shm_writer* w);
+int  shm_create(shm_t* s, const char* path); /* 0 ok, -1 error */
+void shm_write(shm_t* s, unsigned char state);
+void shm_close(shm_t* s);
 
-#endif
+#endif /* SHM_H */

@@ -1,66 +1,51 @@
-CC ?= cc
-LD ?= ld
-CLANG ?= clang
-# Added CLANG_FORMAT variable for flexibility
-CLANG_FORMAT ?= clang-format
-CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
-CFLAGS += -std=gnu11
+# ebpf-telem daemon. No root required to build; runtime capabilities are
+# granted by scripts/setup.sh (setcap cap_bpf,cap_perfmon+ep).
 
-LIBBPF_CFLAGS := $(shell pkg-config --cflags libbpf)
-LIBBPF_LIBS := $(shell pkg-config --libs libbpf)
-NVML_CFLAGS := -I/opt/cuda/targets/x86_64-linux/include
-NVML_LIBS := -L/usr/lib -lnvidia-ml
+CC      ?= gcc
+NVML_INC ?= /opt/cuda/targets/x86_64-linux/include
+NVML_LIB ?= /usr/lib
+BPF_DIR  := ../ebpf
 
-INCLUDES := -Isrc $(LIBBPF_CFLAGS) $(NVML_CFLAGS)
-LIBS := $(LIBBPF_LIBS) $(NVML_LIBS) -pthread
-LDFLAGS ?= -no-pie
+CFLAGS  := -Wall -Wextra -O2 -g -Isrc -I$(BPF_DIR) -I$(NVML_INC) \
+           $(shell pkg-config --cflags libbpf)
+LDLIBS  := $(shell pkg-config --libs libbpf) -L$(NVML_LIB) -lnvidia-ml \
+           -lelf -lz -lm -lpthread
 
-EBPF_OBJ := ../ebpf/cpu_cache_monitor.o
-BLOB_OBJ := ebpf_prog_blob.o
-
-SRCS := \
-	src/main.c \
-	src/config.c \
-	src/log.c \
-	src/filter.c \
-	src/state_machine.c \
-	src/gpu.c \
-	src/perf_counter.c \
-	src/ebpf_cpu_monitor.c \
-	src/shm.c
-
+SRCS := src/config.c src/proc_cpu.c src/ebpf_cpu.c src/perf_llc.c \
+        src/nvml_gpu.c src/filter.c src/state.c src/shm.c \
+        src/telemetry.c src/simulate.c src/pidfile.c src/main.c
 OBJS := $(SRCS:.c=.o)
-FORMAT_FILES := $(SRCS) $(wildcard src/*.h) $(wildcard tests/*.c)
 
-all: ebpf-telem-daemon
+DAEMON := ebpf-telem-daemon
+TESTS  := tests/test_filter tests/test_state tests/test_pidfile
 
-$(EBPF_OBJ):
-	$(MAKE) -C ../ebpf
+all: $(DAEMON)
 
-$(BLOB_OBJ): $(EBPF_OBJ)
-	$(LD) -r -b binary -o $@ $<
+$(BPF_DIR)/llc_probe.skel.h:
+	$(MAKE) -C $(BPF_DIR)
 
-src/%.o: src/%.c
-	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+$(OBJS): src/%.o: src/%.c $(BPF_DIR)/llc_probe.skel.h
+	$(CC) $(CFLAGS) -c $< -o $@
 
-ebpf-telem-daemon: $(OBJS) $(BLOB_OBJ)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(BLOB_OBJ) $(LIBS)
+$(DAEMON): $(OBJS)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
-tests/test_filter: tests/test_filter.c src/filter.c src/log.c
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_filter.c src/filter.c src/log.c
+# Unit tests need only the pure logic objects (no libbpf/NVML).
+tests/test_filter: tests/test_filter.c src/filter.o src/config.o
+	$(CC) $(CFLAGS) $^ -o $@ -lm
 
-tests/test_state_machine: tests/test_state_machine.c src/filter.c src/state_machine.c src/config.c src/log.c
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_state_machine.c src/filter.c src/state_machine.c src/config.c src/log.c
+tests/test_state: tests/test_state.c src/state.o src/filter.o src/config.o
+	$(CC) $(CFLAGS) $^ -o $@ -lm
 
-test: tests/test_filter tests/test_state_machine
+tests/test_pidfile: tests/test_pidfile.c src/pidfile.o
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(TESTS)
 	./tests/test_filter
-	./tests/test_state_machine
-
-format:
-	$(CLANG_FORMAT) -i $(FORMAT_FILES)
+	./tests/test_state
+	./tests/test_pidfile
 
 clean:
-	rm -f ebpf-telem-daemon $(OBJS) $(BLOB_OBJ)
-	rm -f tests/test_filter tests/test_state_machine
+	rm -f $(OBJS) $(DAEMON) $(TESTS)
 
-.PHONY: all test clean format
+.PHONY: all test clean

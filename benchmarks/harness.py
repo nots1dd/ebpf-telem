@@ -1,135 +1,245 @@
-"""
-Benchmark Harness.
+"""Completion client, load generator, and percentile helpers.
 
-Orchestrates benchmark runs with configurable scenarios,
-noise injection, and metric collection.
+Stdlib only. Talks to llama-server's HTTP API per docs/INTERFACES.md section 6
+(POST /completion -> timings.predicted_per_second) and works unchanged against
+the controller's admission proxy on port 8100.
 """
 
-import time
-import torch
-import logging
+from __future__ import annotations
+
 import json
-from typing import Optional, List, Dict, Any
-from dataclasses import dataclass, field, asdict
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
 
-from .metrics_collector import MetricsCollector
-from .noise_injector import NoiseInjector
-
-logger = logging.getLogger(__name__)
-
-
-@dataclass
-class BenchmarkResult:
-    scenario: str
-    mode: str
-    num_tokens: int
-    batch_size: int
-    latencies_ms: List[float] = field(default_factory=list)
-    p50_ms: float = 0.0
-    p90_ms: float = 0.0
-    p95_ms: float = 0.0
-    p99_ms: float = 0.0
-    mean_ms: float = 0.0
-    throughput_tps: float = 0.0
-    state_transitions: int = 0
-    kernel_switches: Dict[str, int] = field(default_factory=dict)
-    gpu_temp_start: int = 0
-    gpu_temp_end: int = 0
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+DEFAULT_PROMPT = ("Write a short story about a robot learning to paint. "
+                  "Include dialogue and a surprise ending.")
+DEFAULT_TIMEOUT_S = 120.0
 
 
-class BenchmarkHarness:
-    def __init__(
-        self,
-        model_fn=None,
-        dispatcher=None,
-        output_path: str = "benchmark_results.json",
-    ):
-        self._model_fn = model_fn
-        self._dispatcher = dispatcher
-        self._output_path = output_path
-        self._results: List[BenchmarkResult] = []
+def percentile(sorted_vals, p):
+    """Percentile with linear interpolation (delegates to stats.percentile)."""
+    from benchmarks import stats
+    return stats.percentile(sorted_vals, p)
 
-    def run_single(
-        self,
-        scenario: str,
-        mode: str,
-        num_tokens: int,
-        batch_size: int,
-        num_warmup: int = 10,
-        num_iterations: int = 100,
-        noise_fn=None,
-    ) -> BenchmarkResult:
-        result = BenchmarkResult(
-            scenario=scenario,
-            mode=mode,
-            num_tokens=num_tokens,
-            batch_size=batch_size,
-        )
 
-        for _ in range(num_warmup):
-            self._run_inference(num_tokens, batch_size)
+def p50(vals):
+    return percentile(vals, 50)
 
-        if noise_fn:
-            noise_fn("start")
 
-        collector = MetricsCollector()
-        collector.start()
+def p95(vals):
+    return percentile(vals, 95)
 
-        for i in range(num_iterations):
-            t_start = time.perf_counter_ns()
-            self._run_inference(num_tokens, batch_size)
-            torch.cuda.synchronize()
-            t_end = time.perf_counter_ns()
-            latency_ms = (t_end - t_start) / 1_000_000
-            result.latencies_ms.append(latency_ms)
 
-        collector.stop()
+def p99(vals):
+    return percentile(vals, 99)
 
-        if noise_fn:
-            noise_fn("stop")
 
-        result.latencies_ms.sort()
-        n = len(result.latencies_ms)
-        result.p50_ms = result.latencies_ms[n // 2]
-        result.p90_ms = result.latencies_ms[int(n * 0.9)]
-        result.p95_ms = result.latencies_ms[int(n * 0.95)]
-        result.p99_ms = result.latencies_ms[int(n * 0.99)]
-        result.mean_ms = sum(result.latencies_ms) / n
-        result.throughput_tps = (num_tokens * batch_size * num_iterations) / (sum(result.latencies_ms) / 1000.0)
+class CompletionClient:
+    """Minimal urllib client for llama-server /completion."""
 
-        if self._dispatcher:
-            result.state_transitions = self._dispatcher.transition_count
+    def __init__(self, base_url, timeout_s=DEFAULT_TIMEOUT_S):
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
 
-        self._results.append(result)
-        return result
+    def completion(self, prompt=DEFAULT_PROMPT, n_predict=64):
+        """Issue one completion. Returns a per-request sample dict:
+        {ok, latency_ms, tok_s, prompt_tok_s, error, ts}."""
+        body = json.dumps({
+            "prompt": prompt,
+            "n_predict": n_predict,
+            "temperature": 0,
+        }).encode()
+        req = urllib.request.Request(
+            self.base_url + "/completion", data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        t0 = time.monotonic()
+        ts = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                payload = json.loads(resp.read().decode())
+            latency_ms = (time.monotonic() - t0) * 1000.0
+            timings = payload.get("timings") or {}
+            return {
+                "ok": True,
+                "latency_ms": latency_ms,
+                "tok_s": timings.get("predicted_per_second"),
+                "prompt_tok_s": timings.get("prompt_per_second"),
+                "error": None,
+                "ts": ts,
+            }
+        except Exception as exc:  # timeout, conn refused, HTTP error: all data
+            latency_ms = (time.monotonic() - t0) * 1000.0
+            return {
+                "ok": False,
+                "latency_ms": latency_ms,
+                "tok_s": None,
+                "prompt_tok_s": None,
+                "error": f"{type(exc).__name__}: {exc}",
+                "ts": ts,
+            }
 
-    def _run_inference(self, num_tokens: int, batch_size: int):
-        Q = torch.randn(batch_size, 8, num_tokens, 128, device="cuda", dtype=torch.float16)
-        K = torch.randn_like(Q)
-        V = torch.randn_like(Q)
+    def healthy(self):
+        """True when GET /health answers 200."""
+        try:
+            with urllib.request.urlopen(self.base_url + "/health",
+                                        timeout=5.0) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
 
-        if self._model_fn:
-            self._model_fn(Q, K, V)
-        elif self._dispatcher:
-            self._dispatcher.dispatch_attention(Q, K, V, IS_CAUSAL=True)
 
-    def save_results(self, path: str = None):
-        path = path or self._output_path
-        data = [r.to_dict() for r in self._results]
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2)
-        logger.info("Results saved to %s", path)
+def wait_health(base_url, timeout_s=30.0, poll_s=0.2):
+    """Poll GET /health until 200. Returns True on success, False on timeout."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(base_url.rstrip("/") + "/health",
+                                        timeout=2.0) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(poll_s)
+    return False
 
-    def print_summary(self):
-        print("\n" + "=" * 80)
-        print(f"{'Scenario':<25} {'Mode':<12} {'P50 (ms)':<10} {'P99 (ms)':<10} {'TPS':<12}")
-        print("-" * 80)
-        for r in self._results:
-            print(
-                f"{r.scenario:<25} {r.mode:<12} {r.p50_ms:<10.2f} "
-                f"{r.p99_ms:<10.2f} {r.throughput_tps:<12.1f}"
-            )
-        print("=" * 80)
+
+class LoadGenerator:
+    """N worker threads, each issuing sequential requests for D seconds."""
+
+    def __init__(self, base_url, duration_s, concurrency=1, n_predict=64,
+                 prompt=DEFAULT_PROMPT, timeout_s=DEFAULT_TIMEOUT_S):
+        self.base_url = base_url
+        self.duration_s = duration_s
+        self.concurrency = concurrency
+        self.n_predict = n_predict
+        self.prompt = prompt
+        self.timeout_s = timeout_s
+        self.samples = []
+        self._lock = threading.Lock()
+
+    def _worker(self, deadline):
+        client = CompletionClient(self.base_url, timeout_s=self.timeout_s)
+        while time.monotonic() < deadline:
+            sample = client.completion(prompt=self.prompt,
+                                       n_predict=self.n_predict)
+            with self._lock:
+                self.samples.append(sample)
+
+    def run(self):
+        """Run the load; returns {"samples": [...], "wall_s": float}."""
+        deadline = time.monotonic() + self.duration_s
+        t0 = time.monotonic()
+        threads = [threading.Thread(target=self._worker, args=(deadline,),
+                                    daemon=True)
+                   for _ in range(self.concurrency)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        wall_s = time.monotonic() - t0
+        self.samples.sort(key=lambda s: s["ts"])
+        return {"samples": list(self.samples), "wall_s": wall_s}
+
+
+class HealthMonitor:
+    """Background thread polling /health; accumulates dead time (ms) during
+    which the endpoint did not answer 200. Used for the adaptive arm's
+    dead-window accounting per METHODOLOGY.md."""
+
+    def __init__(self, base_url, poll_s=0.1):
+        self.base_url = base_url
+        self.poll_s = poll_s
+        self.dead_ms = 0.0
+        self.max_dead_window_ms = 0.0
+        self._stop = threading.Event()
+        self._thread = None
+
+    def _run(self):
+        cur_dead_start = None
+        last = time.monotonic()
+        while not self._stop.is_set():
+            ok = False
+            try:
+                with urllib.request.urlopen(
+                        self.base_url.rstrip("/") + "/health",
+                        timeout=2.0) as resp:
+                    ok = resp.status == 200
+            except Exception:
+                ok = False
+            now = time.monotonic()
+            if not ok:
+                self.dead_ms += (now - last) * 1000.0
+                if cur_dead_start is None:
+                    cur_dead_start = last
+            else:
+                if cur_dead_start is not None:
+                    self.max_dead_window_ms = max(
+                        self.max_dead_window_ms,
+                        (now - cur_dead_start) * 1000.0)
+                    cur_dead_start = None
+            last = now
+            time.sleep(self.poll_s)
+        if cur_dead_start is not None:
+            self.max_dead_window_ms = max(
+                self.max_dead_window_ms,
+                (time.monotonic() - cur_dead_start) * 1000.0)
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        return {"dead_ms": self.dead_ms,
+                "max_dead_window_ms": self.max_dead_window_ms}
+
+
+def port_is_free(port, host="127.0.0.1"):
+    """True when nothing accepts TCP connections on host:port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex((host, port)) != 0
+
+
+def wait_port_free(port, timeout_s=10.0, host="127.0.0.1"):
+    """Wait until a port stops accepting connections. Returns True if freed."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if port_is_free(port, host):
+            return True
+        time.sleep(0.2)
+    return port_is_free(port, host)
+
+
+def free_vram_mb():
+    """Free VRAM in MiB via nvidia-smi; None if unavailable."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10)
+        return int(out.stdout.strip().splitlines()[0])
+    except Exception:
+        return None
+
+
+def wait_vram_free(min_free_mb, timeout_s=60.0, log=None):
+    """Wait until at least min_free_mb of VRAM is free. Returns True if so.
+    Guards against a leaked noise process silently corrupting a rep."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        free = free_vram_mb()
+        if free is None or free >= min_free_mb:
+            return True
+        if time.monotonic() >= deadline:
+            if log:
+                log(f"WARNING: only {free} MiB VRAM free after "
+                    f"{timeout_s:.0f}s wait (wanted {min_free_mb})")
+            return False
+        time.sleep(0.5)

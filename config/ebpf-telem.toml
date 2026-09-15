@@ -1,0 +1,41 @@
+# Controller configuration. Contract: docs/INTERFACES.md section 5.
+
+[shm]
+path = "/dev/shm/ebpf-telem-state"
+poll_ms = 100
+
+[server]
+binary = "llama.cpp/build/bin/llama-server"
+model = "qwen2.5-0.5b-instruct-q8_0.gguf"
+
+[proxy]
+listen_port = 8100
+enabled = true
+
+[pool]
+startup_timeout_s = 30
+min_action_interval_s = 2.0
+
+[profiles.full]
+port = 8110
+args = ["-ngl", "999", "-fa", "on", "-c", "2048", "-t", "4", "-b", "512", "-ub", "512"]
+
+[profiles.reduced]
+port = 8111
+args = ["-ngl", "8", "-fa", "on", "-c", "1024", "-t", "4", "-b", "256", "-ub", "256"]
+
+[profiles.lowpower]
+port = 8112
+args = ["-ngl", "4", "-fa", "on", "-c", "1024", "-t", "2", "-b", "128", "-ub", "128"]
+
+[policy]
+state_profile = { HEALTHY = "full", CPU_CONTENTION = "full", VRAM_PRESSURE = "reduced", GPU_COMPUTE_CONTENDED = "full", THERMAL_THROTTLED = "lowpower" }
+admission = { HEALTHY = -1, CPU_CONTENTION = -1, VRAM_PRESSURE = 2, GPU_COMPUTE_CONTENDED = 1, THERMAL_THROTTLED = 2 }
+cpu_governor_enabled = true
+cpu_governor_cores = 3
+# Containment: on state 1, same-UID CPU hogs (> contain_cpu_pct of one CPU
+# over a ~300 ms /proc window) get restricted to the complement of the
+# reserved cores. Everything touched is restored on state exit AND on
+# controller shutdown. The controller's ancestor chain is never touched.
+contain_enabled = true
+contain_cpu_pct = 50

@@ -5,6 +5,10 @@ triton-env/
 daemon/ebpf-telem-daemon
 daemon/tests/test_filter
 daemon/tests/test_state_machine
+daemon/tests/test_state
+daemon/tests/test_pidfile
+ebpf/vmlinux.h
+ebpf/*.skel.h
 results/
 llama.cpp/
 *.gguf

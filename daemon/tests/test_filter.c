@@ -1,156 +1,178 @@
-#include "filter.h"
-#include "test.h"
+/*
+ * Unit tests for the filtering pipeline (EMA, hysteresis, dwell),
+ * DESIGN.md section 4 semantics. Tiny assert harness: every test prints
+ * PASS/FAIL with its name; the binary exits nonzero on any failure.
+ */
+#include "../src/filter.h"
+
+#include <math.h>
+#include <stdio.h>
+
+static int g_fail; /* set by CHECK inside the current test */
+static int g_total_fail;
+
+#define CHECK(cond)                                            \
+  do                                                           \
+  {                                                            \
+    if (!(cond))                                               \
+    {                                                          \
+      printf("  FAIL %s:%d: %s\n", __func__, __LINE__, #cond); \
+      g_fail = 1;                                              \
+    }                                                          \
+  } while (0)
+
+#define RUN(t)                                       \
+  do                                                 \
+  {                                                  \
+    g_fail = 0;                                      \
+    t();                                             \
+    printf("%s %s\n", g_fail ? "FAIL" : "PASS", #t); \
+    if (g_fail)                                      \
+      g_total_fail++;                                \
+  } while (0)
+
+static int close_to(double a, double b) { return fabs(a - b) < 1e-6; }
 
 static void test_ema_converges_to_steady_state(void)
 {
-  ema_filter f;
-  ema_filter_init(&f, 0.3);
-  for (int i = 0; i < 100; i++)
-  {
-    ema_filter_update(&f, 50.0);
-  }
-  CHECK(ema_filter_value(&f) - 50.0 < 0.01);
+  ema_t e;
+  int   i;
+
+  ema_init(&e, 0.3);
+  for (i = 0; i < 50; i++)
+    ema_update(&e, 100.0);
+  CHECK(close_to(e.value, 100.0));
 }
 
 static void test_ema_smooths_spike(void)
 {
-  ema_filter f;
-  ema_filter_init(&f, 0.3);
-  for (int i = 0; i < 10; i++)
-  {
-    ema_filter_update(&f, 10.0);
-  }
-  double after_spike = ema_filter_update(&f, 100.0);
-  CHECK(after_spike < 100.0);
-  CHECK(after_spike > 10.0);
+  ema_t e;
+  int   i;
+
+  ema_init(&e, 0.3);
+  for (i = 0; i < 50; i++)
+    ema_update(&e, 5.0);
+  ema_update(&e, 60.0);
+  /* DESIGN: 5% -> 60% spike at alpha 0.3 yields ~21, not 60. */
+  CHECK(close_to(e.value, 0.3 * 60.0 + 0.7 * 5.0));
+  CHECK(e.value < 35.0);
 }
 
 static void test_hysteresis_enter_exit(void)
 {
-  hysteresis h;
-  hysteresis_init(&h, 35.0, 15.0, 0);
-  CHECK(!hysteresis_is_active(&h));
+  hyst_t h;
 
-  hysteresis_update(&h, 20.0);
-  CHECK(!hysteresis_is_active(&h));
-
-  hysteresis_update(&h, 36.0);
-  CHECK(hysteresis_is_active(&h));
-
-  hysteresis_update(&h, 25.0);
-  CHECK(hysteresis_is_active(&h));
-
-  hysteresis_update(&h, 14.0);
-  CHECK(!hysteresis_is_active(&h));
+  hyst_init(&h, 35.0, 15.0, 0);
+  CHECK(hyst_update(&h, 10.0) == 0);
+  CHECK(hyst_update(&h, 40.0) == 1); /* crosses enter */
+  CHECK(hyst_update(&h, 20.0) == 1); /* deadband: stays active */
+  CHECK(hyst_update(&h, 10.0) == 0); /* crosses exit */
 }
 
 static void test_hysteresis_deadband(void)
 {
-  hysteresis h;
-  hysteresis_init(&h, 35.0, 15.0, 0);
-  hysteresis_update(&h, 36.0);
-  CHECK(hysteresis_is_active(&h));
+  hyst_t h;
+  int    i;
 
-  for (int x = 16; x < 35; x++)
-  {
-    hysteresis_update(&h, (double)x);
-    CHECK(hysteresis_is_active(&h));
-  }
+  hyst_init(&h, 35.0, 15.0, 0);
+  /* hovering just below enter: never activates */
+  for (i = 0; i < 20; i++)
+    CHECK(hyst_update(&h, 34.5) == 0);
+  CHECK(hyst_update(&h, 36.0) == 1);
+  /* hovering in the deadband below enter: stays active, no oscillation */
+  for (i = 0; i < 20; i++)
+    CHECK(hyst_update(&h, 34.5) == 1);
 }
 
 static void test_inverted_hysteresis_enter_exit(void)
 {
-  hysteresis h;
-  hysteresis_init(&h, 20.0, 50.0, 1);
-  CHECK(!hysteresis_is_active(&h));
+  hyst_t h;
 
-  hysteresis_update(&h, 70.0);
-  CHECK(!hysteresis_is_active(&h));
-
-  hysteresis_update(&h, 19.0);
-  CHECK(hysteresis_is_active(&h));
-
-  hysteresis_update(&h, 40.0);
-  CHECK(hysteresis_is_active(&h));
-
-  hysteresis_update(&h, 51.0);
-  CHECK(!hysteresis_is_active(&h));
+  /* e.g. free VRAM: enter when LOW (<=900), exit when high (>1500) */
+  hyst_init(&h, 900.0, 1500.0, 1);
+  CHECK(hyst_update(&h, 2000.0) == 0);
+  CHECK(hyst_update(&h, 800.0) == 1);  /* crosses enter (down) */
+  CHECK(hyst_update(&h, 1200.0) == 1); /* deadband */
+  CHECK(hyst_update(&h, 1600.0) == 0); /* crosses exit (up) */
 }
 
 static void test_dwell_timer_requires_sustained_condition(void)
 {
-  dwell_timer d;
-  dwell_timer_init(&d, 3, 5);
+  dwell_t d;
 
-  CHECK(!dwell_timer_update(&d, 1));
-  CHECK(!dwell_timer_update(&d, 1));
-  CHECK(dwell_timer_update(&d, 1));
+  dwell_init(&d, 3, 5);
+  CHECK(dwell_update(&d, 1) == 0);
+  CHECK(dwell_update(&d, 1) == 0);
+  CHECK(dwell_update(&d, 1) == 1); /* third sustained cycle switches on */
+  CHECK(dwell_update(&d, 1) == 1);
 }
 
 static void test_dwell_timer_resets_on_false(void)
 {
-  dwell_timer d;
-  dwell_timer_init(&d, 3, 5);
+  dwell_t d;
 
-  dwell_timer_update(&d, 1);
-  dwell_timer_update(&d, 1);
-  dwell_timer_update(&d, 0);
-  CHECK(!dwell_timer_is_confirmed(&d));
-
-  CHECK(!dwell_timer_update(&d, 1));
-  CHECK(!dwell_timer_update(&d, 1));
-  CHECK(dwell_timer_update(&d, 1));
+  dwell_init(&d, 3, 5);
+  CHECK(dwell_update(&d, 1) == 0);
+  CHECK(dwell_update(&d, 1) == 0);
+  CHECK(dwell_update(&d, 0) == 0); /* transient cleared: counter resets */
+  CHECK(dwell_update(&d, 1) == 0);
+  CHECK(dwell_update(&d, 1) == 0);
+  CHECK(dwell_update(&d, 1) == 1);
 }
 
 static void test_dwell_timer_exit_requires_clear_period(void)
 {
-  dwell_timer d;
-  dwell_timer_init(&d, 1, 3);
+  dwell_t d;
+  int     i;
 
-  CHECK(dwell_timer_update(&d, 1));
-
-  CHECK(dwell_timer_update(&d, 0));
-  CHECK(dwell_timer_update(&d, 0));
-  CHECK(!dwell_timer_update(&d, 0));
-
-  CHECK(dwell_timer_update(&d, 1));
-  CHECK(dwell_timer_update(&d, 0));
-  CHECK(dwell_timer_update(&d, 0));
-  CHECK(!dwell_timer_update(&d, 0));
+  dwell_init(&d, 3, 5);
+  for (i = 0; i < 3; i++)
+    dwell_update(&d, 1);
+  CHECK(d.on == 1);
+  for (i = 0; i < 4; i++)
+    CHECK(dwell_update(&d, 0) == 1); /* 4 clear cycles: still on */
+  CHECK(dwell_update(&d, 0) == 0);   /* 5th clear cycle switches off */
+  /* and a true spike during the clear period resets the exit counter */
+  for (i = 0; i < 3; i++)
+    dwell_update(&d, 1);
+  CHECK(dwell_update(&d, 0) == 1);
+  CHECK(dwell_update(&d, 1) == 1);
+  CHECK(dwell_update(&d, 0) == 1); /* exit counter restarted */
 }
 
 static void test_filter_pipeline_full(void)
 {
-  filter_pipeline p;
-  filter_pipeline_init(&p, 0.3, 35.0, 15.0, 3, 5, 0);
+  filter_t f;
+  int      i, on_at = -1;
 
-  for (int i = 0; i < 10; i++)
-  {
-    CHECK(!filter_pipeline_update(&p, 10.0));
-  }
-
-  int triggered = 0;
-  for (int i = 0; i < 10; i++)
-  {
-    if (filter_pipeline_update(&p, 40.0))
-    {
-      triggered = 1;
-      break;
-    }
-  }
-  CHECK(triggered);
+  filter_init(&f, 0.3, 35.0, 15.0, 0, 3, 5);
+  filter_update(&f, 5.0); /* EMA initializes to 5 */
+  /* single spike must not confirm: EMA goes to ~21, below enter */
+  CHECK(filter_update(&f, 60.0) == 0);
+  /* sustained load: EMA ramps past 35, then dwell 3 -> on */
+  for (i = 0; i < 20 && on_at < 0; i++)
+    if (filter_update(&f, 60.0) == 1)
+      on_at = i;
+  CHECK(on_at >= 0);
+  /* sustained low: EMA falls below 15, then dwell 5 -> off */
+  for (i = 0; i < 30; i++)
+    filter_update(&f, 2.0);
+  CHECK(f.dwell.on == 0);
+  CHECK(f.ema.value < 15.0);
 }
 
 int main(void)
 {
-  RUN_TEST(test_ema_converges_to_steady_state);
-  RUN_TEST(test_ema_smooths_spike);
-  RUN_TEST(test_hysteresis_enter_exit);
-  RUN_TEST(test_hysteresis_deadband);
-  RUN_TEST(test_inverted_hysteresis_enter_exit);
-  RUN_TEST(test_dwell_timer_requires_sustained_condition);
-  RUN_TEST(test_dwell_timer_resets_on_false);
-  RUN_TEST(test_dwell_timer_exit_requires_clear_period);
-  RUN_TEST(test_filter_pipeline_full);
-  return g_failures == 0 ? 0 : 1;
+  RUN(test_ema_converges_to_steady_state);
+  RUN(test_ema_smooths_spike);
+  RUN(test_hysteresis_enter_exit);
+  RUN(test_hysteresis_deadband);
+  RUN(test_inverted_hysteresis_enter_exit);
+  RUN(test_dwell_timer_requires_sustained_condition);
+  RUN(test_dwell_timer_resets_on_false);
+  RUN(test_dwell_timer_exit_requires_clear_period);
+  RUN(test_filter_pipeline_full);
+
+  printf("test_filter: %d failures\n", g_total_fail);
+  return g_total_fail ? 1 : 0;
 }

@@ -1,17 +1,23 @@
-CC = clang
-BPFTOOL = bpftool
-CFLAGS = -O2 -g -Wall -target bpf -I/usr/include/$(shell uname -m)-linux-gnu
-LIBBPF_INCLUDES = $(shell pkg-config --cflags libbpf 2>/dev/null || echo "-I/usr/include/bpf")
+# Builds the CO-RE eBPF blob and its libbpf skeleton.
+# Requires: clang (BPF target), bpftool, /sys/kernel/btf/vmlinux.
+# No root needed for building; loading needs CAP_BPF at runtime.
 
-all: cpu_cache_monitor.o
+CLANG   ?= clang
+BPFTOOL ?= bpftool
+VMLINUX_BTF ?= /sys/kernel/btf/vmlinux
 
-cpu_cache_monitor.o: cpu_cache_monitor.c
-	$(CC) $(CFLAGS) $(LIBBPF_INCLUDES) -c $< -o $@
+all: llc_probe.skel.h
 
-generate_skel: cpu_cache_monitor.o
-	$(BPFTOOL) gen skeleton $< > cpu_cache_monitor_skel.h
+vmlinux.h:
+	$(BPFTOOL) btf dump file $(VMLINUX_BTF) format c > $@
+
+llc_probe.bpf.o: llc_probe.bpf.c vmlinux.h
+	$(CLANG) -target bpf -O2 -g -Wall -Wextra -Wno-missing-declarations -I. -c $< -o $@
+
+llc_probe.skel.h: llc_probe.bpf.o
+	$(BPFTOOL) gen skeleton $< > $@
 
 clean:
-	rm -f *.o *.skel.h
+	rm -f vmlinux.h llc_probe.bpf.o llc_probe.skel.h
 
-.PHONY: all clean generate_skel
+.PHONY: all clean

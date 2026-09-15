@@ -1,51 +1,59 @@
-#ifndef EBPF_TELEM_FILTER_H
-#define EBPF_TELEM_FILTER_H
+#ifndef FILTER_H
+#define FILTER_H
+
+/*
+ * Filtering pipeline per DESIGN.md section 4:
+ *   raw metric -> EMA -> hysteresis (deadband) -> dwell timer -> confirmed
+ * Each metric owns an independent filter_t; the state machine combines the
+ * confirmed outputs.
+ */
 
 typedef struct
 {
   double alpha;
   double value;
   int    initialized;
-} ema_filter;
+} ema_t;
+
+void ema_init(ema_t* e, double alpha);
+/* First sample initializes the EMA to the sample value. */
+double ema_update(ema_t* e, double x);
 
 typedef struct
 {
-  double enter_threshold;
-  double exit_threshold;
-  int    active;
-  int    inverted;
-} hysteresis;
+  double enter;
+  double exit;
+  int    inverted; /* 0: enter when v >= enter, exit when v < exit.
+                      1: enter when v <= enter, exit when v > exit. */
+  int active;
+} hyst_t;
+
+void hyst_init(hyst_t* h, double enter, double exit, int inverted);
+int  hyst_update(hyst_t* h, double v);
 
 typedef struct
 {
-  unsigned int enter_dwell_cycles;
-  unsigned int exit_dwell_cycles;
-  unsigned int active_cycles;
-  unsigned int inactive_cycles;
-  int          confirmed;
-} dwell_timer;
+  int enter_cycles;
+  int exit_cycles;
+  int count;
+  int on;
+} dwell_t;
+
+void dwell_init(dwell_t* d, int enter_cycles, int exit_cycles);
+/* cond=1 must hold for enter_cycles consecutive calls to switch on;
+ * cond=0 must hold for exit_cycles consecutive calls to switch off. */
+int dwell_update(dwell_t* d, int cond);
 
 typedef struct
 {
-  ema_filter  ema;
-  hysteresis  hysteresis;
-  dwell_timer dwell;
-} filter_pipeline;
+  ema_t   ema;
+  hyst_t  hyst;
+  dwell_t dwell;
+} filter_t;
 
-void   ema_filter_init(ema_filter* f, double alpha);
-double ema_filter_update(ema_filter* f, double raw);
-double ema_filter_value(const ema_filter* f);
+void filter_init(filter_t* f, double alpha, double enter, double exit, int inverted,
+                 int enter_cycles, int exit_cycles);
+/* Returns 1 while the pipeline output is confirmed on. */
+int filter_update(filter_t* f, double x);
 
-void hysteresis_init(hysteresis* h, double enter, double exit, int inverted);
-int  hysteresis_update(hysteresis* h, double smoothed);
-int  hysteresis_is_active(const hysteresis* h);
-
-void dwell_timer_init(dwell_timer* d, unsigned int enter_dwell, unsigned int exit_dwell);
-int  dwell_timer_update(dwell_timer* d, int condition_active);
-int  dwell_timer_is_confirmed(const dwell_timer* d);
-
-void filter_pipeline_init(filter_pipeline* p, double alpha, double enter, double exit,
-                          unsigned int enter_dwell, unsigned int exit_dwell, int inverted);
-int  filter_pipeline_update(filter_pipeline* p, double raw);
-
-#endif
+#endif /* FILTER_H */

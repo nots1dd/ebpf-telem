@@ -1,68 +1,55 @@
 #include "shm.h"
 
-#include "log.h"
-
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-int shm_writer_open(shm_writer* w, const char* path)
+int shm_create(shm_t* s, const char* path)
 {
-  w->fd   = -1;
-  w->path = strdup(path);
-  if (w->path == NULL)
+  s->fd   = -1;
+  s->byte = NULL;
+  s->fd   = open(path, O_CREAT | O_RDWR, 0644);
+  if (s->fd < 0)
   {
+    fprintf(stderr, "shm: open %s: %s\n", path, strerror(errno));
     return -1;
   }
-
-  int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
-  if (fd < 0)
+  if (ftruncate(s->fd, 1) != 0)
   {
-    LOG_ERROR("failed to open shared memory %s: %s", path, strerror(errno));
-    free(w->path);
-    w->path = NULL;
+    fprintf(stderr, "shm: ftruncate %s failed\n", path);
+    close(s->fd);
+    s->fd = -1;
     return -1;
   }
-
-  if (ftruncate(fd, 1) != 0)
+  s->byte = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0);
+  if (s->byte == MAP_FAILED)
   {
-    LOG_WARN("ftruncate on %s failed: %s", path, strerror(errno));
+    fprintf(stderr, "shm: mmap %s failed\n", path);
+    close(s->fd);
+    s->fd   = -1;
+    s->byte = NULL;
+    return -1;
   }
-
-  w->fd = fd;
+  *s->byte = 0; /* initial value */
   return 0;
 }
 
-int shm_writer_write(shm_writer* w, hardware_state state)
+void shm_write(shm_t* s, unsigned char state)
 {
-  if (w->fd < 0)
-  {
-    return -1;
-  }
-  unsigned char byte = (unsigned char)state;
-  if (lseek(w->fd, 0, SEEK_SET) < 0)
-  {
-    return -1;
-  }
-  if (write(w->fd, &byte, 1) != 1)
-  {
-    return -1;
-  }
-  fsync(w->fd);
-  return 0;
+  if (s->byte)
+    *s->byte = state;
 }
 
-void shm_writer_close(shm_writer* w)
+void shm_close(shm_t* s)
 {
-  if (w->fd >= 0)
-  {
-    close(w->fd);
-    w->fd = -1;
-  }
-  free(w->path);
-  w->path = NULL;
+  if (s->byte)
+    munmap((void*)s->byte, 1);
+  if (s->fd >= 0)
+    close(s->fd);
+  s->byte = NULL;
+  s->fd   = -1;
 }

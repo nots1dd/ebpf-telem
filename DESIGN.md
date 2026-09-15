@@ -1,5 +1,13 @@
 # Design Document: Adaptive LLM Inference via eBPF and GPU Telemetry
 
+> **Status: superseded by v2.** This is the v1 design (restart-based profile
+> switching). The current, implemented system is documented in
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), with contracts in
+> [docs/INTERFACES.md](docs/INTERFACES.md). The measured reasons v1's
+> restart-based adaptation was abandoned are in
+> [docs/POSTMORTEM_V1.md](docs/POSTMORTEM_V1.md). This file is kept for
+> reference; where it disagrees with docs/INTERFACES.md, the latter wins.
+
 ## Table of Contents
 
 1. [System Overview](#1-system-overview)
@@ -30,8 +38,7 @@ with the argument profile for the active state.
 > inside vLLM at Transformer layer boundaries. The runtime has since moved to
 > **llama.cpp** (lightweight, runs on constrained systems that vLLM cannot). llama.cpp
 > compiles its kernels into the binary and exposes only startup-time engine knobs, so
-> adaptation moved from *kernel selection* to *server configuration*. See
-> `docs/vllm_vs_llamacpp.md` for the structural differences and trade-offs.
+> adaptation moved from *kernel selection* to *server configuration*.
 
 ```
 +------------------+     +-------------------+
@@ -80,10 +87,7 @@ read from `/proc/stat` (`procs_running`), not measured in BPF (see §3.2).
 
 ## 2. Finalized System States & Profile Mappings
 
-> Each state now maps to a **llama-server profile** (`llama_cpp_plugin/
-> profiles.py`) rather than a Triton kernel config. The legacy kernel
-> mappings are recorded in `docs/triton_kernels.md`. All profile values below
-> are heuristic and unvalidated.
+> All profile values below are heuristic and unvalidated.
 
 ### State 0: OPTIMISTIC (Healthy)
 
@@ -166,17 +170,6 @@ When multiple states are active simultaneously, the state machine uses this prio
 **Language**: C (libbpf for eBPF, direct NVML calls; chosen over the earlier
 Rust/aya prototype for direct NVML access and a dependency-light runtime)
 
-**Modules**:
-- `config.c` -- hand-written TOML parser, GPU tier detection
-- `filter.c` -- EMA, Hysteresis, DwellTimer, FilterPipeline
-- `state_machine.c` -- Priority state machine, metric evaluation
-- `shm.c` -- POSIX shared memory writer (1-byte atomic writes)
-- `ebpf_cpu_monitor.c` -- libbpf backend (perf-event LLC counters), reads
-  `/proc` counters (run queue, NUMA)
-- `perf_counter.c` -- raw `perf_event_open` fallback
-- `gpu.c` -- NVML temperature/clock/throttle queries, tier detection; CUPTI
-  PM Sampling is a stub (L2 hit rate, DRAM BW inactive)
-
 **Polling architecture**:
 - eBPF/CPU: 10ms interval (configurable)
 - CUPTI: stubbed (L2 hit rate / DRAM BW not measured; the 50ms CUPTI poll
@@ -187,26 +180,11 @@ Rust/aya prototype for direct NVML access and a dependency-light runtime)
 
 **Language**: C, compiled with clang to BPF bytecode
 
-**Programs**:
-- `cpu_cache_monitor.c` -- Two `perf_event` programs (`handle_cache_ref`,
-  `handle_cache_miss`) attached to the LLC references/misses hardware counters
-
 Run-queue length is read from `/proc/stat` (`procs_running`) rather than
 measured in BPF, avoiding any kprobe/tracepoint attach and the tracefs
 permissions they need.
 
 **Data flow**: BPF maps (PERCPU_ARRAY) -> user-space daemon reads via `bpf_map_lookup_elem`
-
-### 3.3 Legacy Triton Kernel Portfolio (`triton_kernels/`)
-
-**Language**: Python/Triton
-
-5 pre-compiled FlashAttention variants, each a separate `@triton.jit` function
-with different `tl.constexpr` parameters (BLOCK_M, BLOCK_N, num_warps, num_stages).
-
-> **Legacy.** These kernels powered the old vLLM integration and are no longer
-> on the runtime path; they are kept for reference and for the legacy benchmark
-> suite (`benchmarks/run_all.py`). See `docs/vllm_vs_llamacpp.md`.
 
 ### 3.4 llama.cpp Plugin (`llama_cpp_plugin/`)
 
