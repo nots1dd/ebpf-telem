@@ -6,7 +6,8 @@ one of five hardware states; a Python controller adapts the serving stack -
 admission control, CPU affinity, or an instant switch between pre-warmed
 llama-server profiles - with no server restart on the hot path.
 
-> Design docs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what and why),
+> Design docs: [docs/GUIDE.md](docs/GUIDE.md) (end-to-end walkthrough -
+> start here), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what and why),
 > [docs/INTERFACES.md](docs/INTERFACES.md) (contracts),
 > [docs/METHODOLOGY.md](docs/METHODOLOGY.md) (how claims are measured),
 > [docs/POSTMORTEM_V1.md](docs/POSTMORTEM_V1.md) (why the previous
@@ -52,5 +53,20 @@ python3 -m unittest discover -s tests -v     # 56 Python tests (no GPU needed)
 Six scenarios, each comparing a STATIC full-offload llama-server against the
 ADAPTIVE stack under identical, interleaved noise (see docs/METHODOLOGY.md):
 telemetry overhead, CPU contention, VRAM pressure (availability win),
-GPU compute contention (tail-latency win), thermal load, and mixed.
+GPU compute contention (throughput win via admission control), thermal load,
+and mixed.
 Results land in `results/` as JSON + human summaries.
+
+## Measured results (GTX 1650, final full run)
+
+Full detail: [docs/RESULTS.md](docs/RESULTS.md). Headlines:
+
+- **VRAM pressure**: static full-offload server availability 0.0 (cannot
+  allocate); adaptive serves 100% of requests at ~42 tok/s via the reduced
+  pool member (p = 0.02, 6/6 reps).
+- **GPU compute contention**: +44% useful throughput (34.9 -> 50.2 tok/s,
+  CI excludes 0) from admission control; P99 tradeoff documented.
+- **Telemetry overhead**: < 1% throughput at idle (CI straddles 0), zero
+  false transitions, zero dead windows across all runs.
+- CPU contention / thermal / mixed: parity (mechanisms verified; GPU-bound
+  workload leaves nothing for CPU-side levers - see docs/POSTMORTEM_V1.md).
