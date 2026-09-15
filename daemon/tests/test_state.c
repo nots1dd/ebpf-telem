@@ -54,18 +54,22 @@ static state_input_t base(void)
 {
   state_input_t in;
 
-  in.runq              = 1;
-  in.busy_pct          = 5;
-  in.llc_avail         = 1;
-  in.llc_miss_pct      = 5;
-  in.util_gpu_pct      = 5;
-  in.other_proc_count  = 0;
-  in.mem_free_mb       = 3000;
-  in.other_proc_mem_mb = 0;
-  in.temp_c            = 40;
-  in.sm_clock_mhz      = 1785;
-  in.sm_clock_max_mhz  = 1785;
-  in.throttle_thermal  = 0;
+  in.runq                   = 1;
+  in.busy_pct               = 5;
+  in.llc_avail              = 1;
+  in.llc_miss_pct           = 5;
+  in.runq_lat_avail         = 0;
+  in.runq_lat_ms            = 0;
+  in.watched_runq_lat_avail = 0;
+  in.watched_runq_lat_ms    = 0;
+  in.util_gpu_pct           = 5;
+  in.other_proc_count       = 0;
+  in.mem_free_mb            = 3000;
+  in.other_proc_mem_mb      = 0;
+  in.temp_c                 = 40;
+  in.sm_clock_mhz           = 1785;
+  in.sm_clock_max_mhz       = 1785;
+  in.throttle_thermal       = 0;
   return in;
 }
 
@@ -214,6 +218,71 @@ static void test_state_machine_gpu_contended_foreign_process_leaves(void)
   CHECK(feed(&in, 1) == STATE_HEALTHY);
 }
 
+/* Runqueue-latency trigger (watched pool pids): entry + exit. */
+static void test_state_machine_runq_lat_watched_enter_exit(void)
+{
+  state_input_t in = base();
+
+  setup();
+  in.watched_runq_lat_avail = 1;
+  in.runq_lat_avail         = 1;
+  in.watched_runq_lat_ms    = 10.0;     /* >= enter 5.0 */
+  CHECK(feed(&in, 2) == STATE_HEALTHY); /* dwell not reached */
+  CHECK(feed(&in, 1) == STATE_CPU_CONTENTION);
+  in.watched_runq_lat_ms = 0.0;
+  CHECK(feed(&in, 5) == STATE_CPU_CONTENTION); /* EMA decay + exit dwell */
+  CHECK(feed(&in, 4) == STATE_HEALTHY);
+}
+
+/* Fallback: no watched pids -> system runqueue latency drives the path. */
+static void test_state_machine_runq_lat_system_fallback(void)
+{
+  state_input_t in = base();
+
+  setup();
+  in.runq_lat_avail = 1;
+  in.runq_lat_ms    = 10.0;
+  CHECK(feed(&in, 3) == STATE_CPU_CONTENTION);
+}
+
+/* Neither latency metric available: values ignored, state stays healthy. */
+static void test_state_machine_runq_lat_null_ignored(void)
+{
+  state_input_t in = base();
+
+  setup();
+  in.runq_lat_avail         = 0;
+  in.watched_runq_lat_avail = 0;
+  in.runq_lat_ms            = 99.0;
+  in.watched_runq_lat_ms    = 99.0;
+  CHECK(feed(&in, 6) == STATE_HEALTHY);
+}
+
+/* Latency below the enter threshold never triggers. */
+static void test_state_machine_runq_lat_below_enter(void)
+{
+  state_input_t in = base();
+
+  setup();
+  in.watched_runq_lat_avail = 1;
+  in.watched_runq_lat_ms    = 4.0; /* < 5.0 enter */
+  CHECK(feed(&in, 6) == STATE_HEALTHY);
+}
+
+/* Watched set is preferred over the system value when both are present:
+   hot system + cool watched = no contention for our pool. */
+static void test_state_machine_runq_lat_watched_preferred(void)
+{
+  state_input_t in = base();
+
+  setup();
+  in.runq_lat_avail         = 1;
+  in.runq_lat_ms            = 50.0; /* system hot */
+  in.watched_runq_lat_avail = 1;
+  in.watched_runq_lat_ms    = 0.5; /* but our pool is fine */
+  CHECK(feed(&in, 6) == STATE_HEALTHY);
+}
+
 static void test_state_machine_thermal_throttle_bits(void)
 {
   state_input_t in = base();
@@ -315,6 +384,11 @@ int main(void)
   RUN(test_state_machine_gpu_contended_with_foreign_process);
   RUN(test_state_machine_gpu_contended_require_other_off);
   RUN(test_state_machine_gpu_contended_foreign_process_leaves);
+  RUN(test_state_machine_runq_lat_watched_enter_exit);
+  RUN(test_state_machine_runq_lat_system_fallback);
+  RUN(test_state_machine_runq_lat_null_ignored);
+  RUN(test_state_machine_runq_lat_below_enter);
+  RUN(test_state_machine_runq_lat_watched_preferred);
   RUN(test_state_machine_thermal_throttle_bits);
   RUN(test_state_machine_thermal_temp);
   RUN(test_state_machine_thermal_clock_evidence);

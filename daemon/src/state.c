@@ -18,6 +18,7 @@ void state_init(state_machine_t* sm, const thresholds_t* t)
   ema_init(&sm->runq_ema, t->ema_alpha);
   ema_init(&sm->busy_ema, t->ema_alpha);
   ema_init(&sm->llc_ema, t->ema_alpha);
+  ema_init(&sm->runq_lat_ema, t->ema_alpha);
   ema_init(&sm->util_ema, t->ema_alpha);
   ema_init(&sm->mem_free_ema, t->ema_alpha);
   ema_init(&sm->other_mem_ema, t->ema_alpha);
@@ -30,6 +31,7 @@ void state_init(state_machine_t* sm, const thresholds_t* t)
   hyst_init(&sm->h_vram_other, t->vram_other_enter_mb, t->vram_other_exit_mb, 0);
   hyst_init(&sm->h_gpu_util, t->gpu_util_enter_pct, t->gpu_util_exit_pct, 0);
   hyst_init(&sm->h_temp, t->thermal_temp_enter_c, t->thermal_temp_exit_c, 0);
+  hyst_init(&sm->h_runq_lat, t->cpu_runq_lat_enter_ms, t->cpu_runq_lat_exit_ms, 0);
 
   dwell_init(&sm->d_cpu, t->enter_dwell_cycles, t->exit_dwell_cycles);
   dwell_init(&sm->d_vram, t->enter_dwell_cycles, t->exit_dwell_cycles);
@@ -54,14 +56,23 @@ int state_update(state_machine_t* sm, const state_input_t* in)
   ema_update(&sm->other_mem_ema, in->other_proc_mem_mb);
   ema_update(&sm->temp_ema, in->temp_c);
 
-  /* State 1 CPU_CONTENTION: (runq AND busy) OR (llc, if available). */
+  /* State 1 CPU_CONTENTION: (runq AND busy) OR llc (if available) OR
+   * runqueue latency (if available: watched pool pids preferred, system
+   * latency as fallback). Exit when ALL active paths have cleared. */
   {
     int h_runq = hyst_update(&sm->h_runq, sm->runq_ema.value);
     int h_busy = hyst_update(&sm->h_busy, sm->busy_ema.value);
     int h_llc  = 0;
+    int h_lat  = 0;
     if (in->llc_avail)
       h_llc = hyst_update(&sm->h_llc, sm->llc_ema.value);
-    a1 = dwell_update(&sm->d_cpu, (h_runq && h_busy) || h_llc);
+    if (in->watched_runq_lat_avail || in->runq_lat_avail)
+    {
+      double lat = in->watched_runq_lat_avail ? in->watched_runq_lat_ms : in->runq_lat_ms;
+      ema_update(&sm->runq_lat_ema, lat);
+      h_lat = hyst_update(&sm->h_runq_lat, sm->runq_lat_ema.value);
+    }
+    a1 = dwell_update(&sm->d_cpu, (h_runq && h_busy) || h_llc || h_lat);
   }
 
   /* State 2 VRAM_PRESSURE: free VRAM low OR other-process VRAM high. */

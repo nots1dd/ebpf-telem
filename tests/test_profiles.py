@@ -17,7 +17,17 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual(self.cfg.shm_poll_ms, 100)
         self.assertEqual(self.cfg.proxy_listen_port, 8100)
         self.assertTrue(self.cfg.proxy_enabled)
-        self.assertEqual(set(self.cfg.profiles), {"full", "reduced", "lowpower"})
+        # exact set would break on purpose when the config gains a profile;
+        # require the three core profiles to exist and be well-formed
+        self.assertLessEqual({"full", "reduced", "lowpower"},
+                             set(self.cfg.profiles))
+        for name, p in self.cfg.profiles.items():
+            self.assertTrue(p.port, f"profile {name} missing port")
+            self.assertTrue(p.args, f"profile {name} missing args")
+        # every state must map to a profile that exists
+        for state, pname in self.cfg.policy["state_profile"].items():
+            self.assertIn(pname, self.cfg.profiles,
+                          f"state {state} maps to unknown profile {pname}")
 
     def test_argv_full_exact(self):
         argv = render_argv(self.cfg, self.cfg.profiles["full"])

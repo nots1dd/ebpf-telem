@@ -8,7 +8,8 @@ needed, change this file first.
 
 ```
 0 HEALTHY                 all metrics nominal
-1 CPU_CONTENTION          host CPU saturated / runqueue pressure (LLC miss high if measurable)
+1 CPU_CONTENTION          host CPU saturated / runqueue pressure (LLC miss high if
+                          measurable, or runqueue scheduling latency high via eBPF)
 2 VRAM_PRESSURE           other processes hold VRAM; free VRAM below what the full profile needs
 3 GPU_COMPUTE_CONTENDED   GPU SMs saturated by other compute work
 4 THERMAL_THROTTLED       NVML throttle reasons active, or temp/clock evidence of thermal limit
@@ -45,7 +46,11 @@ use `null` when a metric is unavailable, e.g. no CAP_PERFMON):
     "busy_pct": 34.1,          // system-wide CPU busy, 100*busy/total jiffies delta
     "ctx_switches_per_s": 8123, // eBPF sched_switch rate (null if BPF unavailable)
     "per_cpu_busy_pct": [10.0, 12.1, ...],   // one entry per logical CPU, from /proc/stat
-    "llc_miss_pct": 12.3       // perf LLC misses/references (null if not permitted)
+    "llc_miss_pct": 12.3,      // perf LLC misses/references (null if not permitted)
+    "runq_lat_ms": 0.42,       // eBPF: avg wakeup->scheduled latency, all tasks
+                               // (null if BPF unavailable)
+    "watched_runq_lat_ms": 0.31 // same, pool-member pids only (null if BPF
+                               // unavailable or no watched pids registered)
   },
   "gpu": {
     "temp_c": 41,
@@ -57,6 +62,8 @@ use `null` when a metric is unavailable, e.g. no CAP_PERFMON):
     "mem_used_mb": 635,
     "mem_free_mb": 3461,
     "other_proc_mem_mb": 0,    // VRAM held by processes that are NOT our pool members
+    "other_proc_count": 0,     // number of those foreign GPU processes (drives
+                               // the state-3 gate, see §3a amendment A2)
     "throttle_reasons": "0x0", // hex string of nvmlClocksEventReasons bitmask
     "thermal_active": false,   // any SW/HW thermal slowdown bit
     "power_w": null            // null when GPU does not report power (GTX 1650)
@@ -89,6 +96,10 @@ daemon will permanently see VRAM_PRESSURE once the warm pool is up.
   after `Popen`, before the member has loaded the model and grabbed VRAM), not
   after health checks. Otherwise the daemon sees unregistered VRAM during pool
   spawn and enters VRAM_PRESSURE spuriously.
+- The same set also feeds the BPF watched-pid map (`watched` in
+  `ebpf/llc_probe.bpf.c`): pool-member runqueue latency
+  (`watched_runq_lat_ms`) is attributed separately for the CPU_CONTENTION
+  latency trigger. The daemon syncs the map whenever the file content changes.
 
 Amendment A2 (state 3 requires a foreign GPU process): `GPU_COMPUTE_CONTENDED`
 enters only when `util_gpu_ema >= gpu_util_enter_pct` AND at least one GPU
@@ -112,6 +123,8 @@ ebpf-telem-daemon [options]
   --config FILE           key=value thresholds file (optional; defaults compiled in)
   --no-ebpf               skip BPF load even if permitted (degraded: /proc only)
   --simulate FILE         read metric samples from FILE instead of hardware
+  --exclude-pid-file PATH own-pool PID file, re-read every NVML cycle
+                          (default /dev/shm/ebpf-telem-exclude-pids; see §3a)
   --once                  single sample then exit (smoke test)
   --verbose               debug logging to stderr
   -h, --help              usage
@@ -124,9 +137,14 @@ failure, 3 unexpected internal error.
 
 Plain text, one sample per line, `key=value` pairs separated by spaces. Keys:
 `runq busy_pct llc_miss_pct temp_c sm_clock_mhz util_gpu_pct mem_used_mb
-other_proc_mem_mb throttle_reasons sleep_ms`. `sleep_ms` controls pacing.
+other_proc_mem_mb other_proc_count throttle_reasons runq_lat_ms
+watched_runq_lat_ms sleep_ms`. `sleep_ms` controls pacing.
 Unspecified keys keep their previous value. `#` starts a comment. The simulator
 feeds these through the SAME filter + state-machine code path as real metrics.
+`llc_miss_pct`, `runq_lat_ms` and `watched_runq_lat_ms` report as unavailable
+(null) until their key appears at least once; `runq_lat_ms` alone (no
+`watched_runq_lat_ms`) exercises the system-latency fallback of the state-1
+trigger.
 
 Example:
 ```
@@ -143,13 +161,17 @@ Flat `key = value`, `#` comments. Keys (defaults shown):
 ```
 # CPU_CONTENTION (state 1): enter when runq_ema >= cpu_runq_enter AND
 # busy_ema >= cpu_busy_enter_pct; if LLC available, llc_miss_ema >= llc_miss_enter_pct
-# is an alternative trigger (either sufficient).
+# is an alternative trigger; likewise runqueue latency (watched pool pids
+# preferred, system-wide fallback) is an alternative trigger when BPF is
+# available. Any one sufficient; exit when ALL active paths clear.
 cpu_runq_enter = 12
 cpu_runq_exit = 8
 cpu_busy_enter_pct = 90.0
 cpu_busy_exit_pct = 70.0
 llc_miss_enter_pct = 35.0
 llc_miss_exit_pct = 15.0
+cpu_runq_lat_enter_ms = 5.0
+cpu_runq_lat_exit_ms = 2.0
 # VRAM_PRESSURE (state 2)
 vram_free_enter_mb = 900
 vram_free_exit_mb = 1500
@@ -158,6 +180,7 @@ vram_other_exit_mb = 256
 # GPU_COMPUTE_CONTENDED (state 3)
 gpu_util_enter_pct = 90.0
 gpu_util_exit_pct = 60.0
+gpu_contend_requires_other = 1   # 1 = also require a foreign GPU process (§3a A2)
 # THERMAL_THROTTLED (state 4)
 thermal_temp_enter_c = 80
 thermal_temp_exit_c = 70
@@ -306,7 +329,8 @@ Noise tools (all print a `READY` line on startup, all take `--duration S` with 0
 - `daemon/tests/` (C, `make -C daemon test`): EMA converge/spike, hysteresis
   enter/exit + deadband + inverted, dwell sustained/reset/exit-clear, pipeline
   end-to-end, state machine priority + each state's enter/exit, metric-unavailable
-  handling. >= 14 tests.
+  handling, pidfile parser (missing/malformed/empty), state-3 foreign-process
+  gate (A2), runqueue-latency trigger entry/exit/fallback/null. >= 14 tests.
 - `tests/` (stdlib `unittest`, run `python3 -m unittest discover -s tests -v`):
   shm writer/reader roundtrip, profile rendering to argv, policy mapping,
   admission proxy unit behavior, stats math sanity, controller against a STUB

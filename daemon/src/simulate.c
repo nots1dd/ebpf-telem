@@ -21,6 +21,10 @@ struct sim_s
   double             mem_used_mb;
   double             other_proc_mem_mb;
   int                other_proc_count;
+  double             runq_lat_ms;
+  int                runq_lat_seen;
+  double             watched_runq_lat_ms;
+  int                watched_runq_lat_seen;
   unsigned long long throttle_reasons;
   int                lineno;
 };
@@ -65,6 +69,16 @@ static void apply_kv(sim_t* s, const char* key, const char* val)
     s->other_proc_count = (int)strtol(val, NULL, 10);
   else if (strcmp(key, "throttle_reasons") == 0)
     s->throttle_reasons = strtoull(val, NULL, 0); /* handles 0x.. */
+  else if (strcmp(key, "runq_lat_ms") == 0)
+  {
+    s->runq_lat_ms   = strtod(val, NULL);
+    s->runq_lat_seen = 1;
+  }
+  else if (strcmp(key, "watched_runq_lat_ms") == 0)
+  {
+    s->watched_runq_lat_ms   = strtod(val, NULL);
+    s->watched_runq_lat_seen = 1;
+  }
 }
 
 int sim_next(sim_t* s, cpu_metrics_t* cpu, gpu_sample_t* gpu, int* sleep_ms)
@@ -101,13 +115,17 @@ int sim_next(sim_t* s, cpu_metrics_t* cpu, gpu_sample_t* gpu, int* sleep_ms)
       continue; /* blank/comment line */
 
     memset(cpu, 0, sizeof(*cpu));
-    cpu->runq             = (int)s->runq;
-    cpu->busy_pct         = s->busy_pct;
-    cpu->ctx_avail        = 0; /* eBPF not touched in simulate mode */
-    cpu->per_cpu_busy_pct = NULL;
-    cpu->ncpu             = 0;
-    cpu->llc_avail        = s->llc_seen;
-    cpu->llc_miss_pct     = s->llc_miss_pct;
+    cpu->runq                   = (int)s->runq;
+    cpu->busy_pct               = s->busy_pct;
+    cpu->ctx_avail              = 0; /* eBPF not touched in simulate mode */
+    cpu->per_cpu_busy_pct       = NULL;
+    cpu->ncpu                   = 0;
+    cpu->llc_avail              = s->llc_seen;
+    cpu->llc_miss_pct           = s->llc_miss_pct;
+    cpu->runq_lat_avail         = s->runq_lat_seen;
+    cpu->runq_lat_ms            = s->runq_lat_ms;
+    cpu->watched_runq_lat_avail = s->watched_runq_lat_seen;
+    cpu->watched_runq_lat_ms    = s->watched_runq_lat_ms;
 
     memset(gpu, 0, sizeof(*gpu));
     gpu->temp_c            = (unsigned)s->temp_c;

@@ -10,7 +10,9 @@
  * separated by spaces, "#" comments. Keys: runq busy_pct llc_miss_pct
  * temp_c sm_clock_mhz util_gpu_pct mem_used_mb other_proc_mem_mb
  * throttle_reasons sleep_ms, plus other_proc_count (amendment A2: number
- * of foreign GPU processes, drives the state-3 contention gate).
+ * of foreign GPU processes, drives the state-3 contention gate) and
+ * runq_lat_ms / watched_runq_lat_ms (BPF runqueue-latency trigger; each
+ * stays "unavailable" (null) until its key appears once).
  * Unspecified keys keep their previous value.
  * NVML/eBPF/perf are not touched in this mode; samples go through the same
  * filter + state-machine path as real metrics.

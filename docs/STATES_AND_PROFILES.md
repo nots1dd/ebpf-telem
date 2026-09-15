@@ -152,6 +152,13 @@ problems the server cannot influence.
 
 ## 4. Tuning guide
 
+- **Adding a profile**: add a `[profiles.<name>]` table (port + args) and map
+  a state to it in `[policy].state_profile`. The pool spawns it, the demo
+  lists it, and the proxy can target it - no other code changes. Mind the
+  VRAM budget: every pool member is resident, so total pool VRAM must leave
+  room for the pressure profile to matter. (Example in the shipped config:
+  `full_cpu_dim` = full offload with a halved context, mapped to
+  CPU_CONTENTION.)
 - **Different model size**: update the profiles' `-ngl`/`-c` so `reduced`
   still fits the enter threshold's gap, and re-derive `vram_free_enter_mb` as
   (full profile footprint + ~250 MB margin).

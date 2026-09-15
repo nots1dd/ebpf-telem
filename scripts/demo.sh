@@ -13,10 +13,11 @@
 #   4. CPU contention, compared: a bare STATIC llama-server under an 8-thread
 #      cache-thrashing hog, then the ADAPTIVE stack under the same hog
 #      (state byte -> 1, server pinned to dedicated cores, hog contained).
-#   5. VRAM pressure, compared: a co-tenant grabs 2000 MB of the 4 GB card.
-#      The STATIC full-offload server cannot (re)start - availability 0.
-#      The ADAPTIVE stack (state byte -> 2) re-points the proxy to the
-#      pre-warmed reduced-offload member and keeps serving.
+#   5. VRAM pressure, compared: a co-tenant grabs VRAM until only ~500 MB is
+#      free (computed live). The STATIC server (HEALTHY profile) cannot
+#      (re)start - availability 0. The ADAPTIVE stack (state byte -> 2)
+#      re-points the proxy to the pre-warmed pressure profile and keeps
+#      serving.
 #   6. Verdict: a scoreboard per phase plus an overall winner, computed from
 #      the numbers just measured - not hardcoded.
 #
@@ -126,7 +127,7 @@ import sys
 from benchmarks import harness
 if not harness.wait_health("http://127.0.0.1:$PROXY_PORT", timeout_s=90.0):
     sys.exit("proxy did not become healthy; see $CTRL_LOG")
-print("   proxy healthy (warm pool up: full :8110, reduced :8111, lowpower :8112)")
+print(f"   proxy healthy (warm pool up: $POOL_DESC)")
 PY
 }
 
@@ -192,6 +193,35 @@ fi
 step "2/7 hardware"
 hw_info
 
+# Pull everything profile-related from the TOML - nothing about profiles,
+# ports, or state mappings is hardcoded below.
+note "profiles (from config/ebpf-telem.toml):"
+python3 - config/ebpf-telem.toml results/demo_cfg.env <<'PY'
+import sys, tomllib
+cfg = tomllib.load(open(sys.argv[1], "rb"))
+profiles = cfg["profiles"]
+policy = cfg["policy"]
+sp = policy["state_profile"]
+for name, p in profiles.items():
+    states = [s for s, pn in sp.items() if pn == name]
+    args = " ".join(p["args"])
+    print(f"     {name:<14} :{p['port']:<6} states={','.join(states) or '-':<38} args={args}")
+healthy_name = sp["HEALTHY"]
+vram_name = sp["VRAM_PRESSURE"]
+pool_desc = ", ".join("{} :{}".format(n, p["port"]) for n, p in profiles.items())
+lines = [
+    "STATIC_ARGS=" + repr(" ".join(profiles[healthy_name]["args"])),
+    "HEALTHY_PROFILE=" + repr(healthy_name),
+    "VRAM_PROFILE=" + repr(vram_name),
+    "VRAM_PROFILE_PORT=" + str(profiles[vram_name]["port"]),
+    "GOVERNOR_CORES=" + str(policy.get("cpu_governor_cores", "?")),
+    "POOL_DESC=" + repr(pool_desc),
+]
+with open(sys.argv[2], "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+source results/demo_cfg.env
+
 step "3/7 start daemon + adaptive stack; healthy baseline"
 note "watch: the state byte at $SHM (0=HEALTHY 1=CPU 2=VRAM 3=GPU 4=THERMAL)"
 rm -f "$SHM" "$TELEM"
@@ -205,13 +235,14 @@ bench $PROXY_PORT 8 baseline
 
 step "4/7 CPU contention: STATIC vs ADAPTIVE (8-thread cache-thrash hog)"
 note "expected: state byte -> 1 (CPU_CONTENTION) in the adaptive arm;"
-note "          controller pins the server to 3 cores, contains the hog."
+note "          controller pins the server to $GOVERNOR_CORES physical cores, contains the hog."
 
-# STATIC arm: bare llama-server, no controller running, hog active.
+# STATIC arm: bare llama-server with the HEALTHY profile's args (the
+# "static" baseline = always the healthy profile, no controller running).
 stop_controller
-note "starting bare static server on :$STATIC_PORT (no controller)..."
+note "starting bare static server on :$STATIC_PORT (profile: $HEALTHY_PROFILE, no controller)..."
 llama.cpp/build/bin/llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf \
-    --port $STATIC_PORT -ngl 999 -fa on -c 2048 -t 4 \
+    --port $STATIC_PORT $STATIC_ARGS \
     >results/demo_static_server.log 2>&1 &
 STATIC_PID=$!
 PIDS+=($STATIC_PID)
@@ -239,10 +270,10 @@ bench $PROXY_PORT 12 cpu_adaptive
 stop_noise
 sleep 5
 
-step "5/7 VRAM pressure: STATIC vs ADAPTIVE (co-tenant grabs 2000 MB)"
-note "expected: static full-offload server cannot (re)start (needs ~635 MB,"
-note "          ~540 MB free); adaptive re-points to the reduced member."
-# kill the static server first: the point is that it cannot come back.
+step "5/7 VRAM pressure: STATIC vs ADAPTIVE (co-tenant grabs VRAM)"
+# Grab enough VRAM that only ~500 MB stays free: enough for the pressure
+# profile (already resident) but not for the HEALTHY profile to (re)start.
+# Computed live, so this works no matter how many profiles the pool holds.
 kill "$STATIC_PID" 2>/dev/null || true
 wait "$STATIC_PID" 2>/dev/null || true
 PIDS=("${PIDS[@]/$STATIC_PID}")
@@ -250,25 +281,34 @@ python3 - <<PY
 from benchmarks import harness
 harness.wait_port_free($STATIC_PORT, timeout_s=15.0)
 PY
-triton-env/bin/python benchmarks/noise/gpu_burn.py --vram-mb 2000 --duration 0 \
+FREE_MB=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)
+GRAB_MB=$(( FREE_MB - 500 ))
+if [ "$GRAB_MB" -lt 800 ]; then
+    echo "only ${FREE_MB} MiB free before the burn; not enough headroom to demo VRAM pressure" >&2
+    exit 1
+fi
+note "free VRAM now: ${FREE_MB} MiB; grabbing ${GRAB_MB} MiB -> ~500 MiB left"
+note "expected: static server (profile $HEALTHY_PROFILE) cannot (re)start;"
+note "          adaptive re-points to the $VRAM_PROFILE member (:$VRAM_PROFILE_PORT)."
+triton-env/bin/python benchmarks/noise/gpu_burn.py --vram-mb "$GRAB_MB" --duration 0 \
     >results/demo_gpu_burn.log 2>&1 &
 NOISE_PID=$!
 PIDS+=($NOISE_PID)
 sleep 8   # let the burn grab and hold the VRAM
 note "state byte under pressure: $(state_byte)"
 
-# STATIC arm: try to start the full-offload server under pressure.
-note "attempting to start the static full-offload server under pressure..."
+# STATIC arm: try to start the HEALTHY-profile server under pressure.
+note "attempting to start the static $HEALTHY_PROFILE server under pressure..."
 llama.cpp/build/bin/llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf \
-    --port $STATIC_PORT -ngl 999 -fa on -c 2048 -t 4 \
+    --port $STATIC_PORT $STATIC_ARGS \
     >results/demo_static_server2.log 2>&1 &
 STATIC_PID=$!
 PIDS+=($STATIC_PID)
-python3 - "$ARMS" <<'PY'
+python3 - "$ARMS" "$STATIC_PORT" <<'PY'
 import json, sys
 from benchmarks import harness
-arms_path = sys.argv[1]
-ok = harness.wait_health("http://127.0.0.1:8130", timeout_s=20.0)
+arms_path, port = sys.argv[1], sys.argv[2]
+ok = harness.wait_health(f"http://127.0.0.1:{port}", timeout_s=20.0)
 rec = {"label": "vram_static", "n": 0, "availability": 0.0, "tok_s": None, "p50_ms": None}
 if ok:
     rec.update(availability=1.0)

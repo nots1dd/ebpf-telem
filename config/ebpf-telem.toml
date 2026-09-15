@@ -46,6 +46,10 @@ args = ["-ngl", "999", "-fa", "on", "-c", "2048", "-t", "4", "-b", "512", "-ub",
 port = 8111
 args = ["-ngl", "8", "-fa", "on", "-c", "1024", "-t", "4", "-b", "256", "-ub", "256"]
 
+[profiles.full_cpu_dim]
+port = 8113
+args = ["-ngl", "999", "-fa", "on", "-c", "1024", "-t", "4", "-b", "256", "-ub", "256"]
+
 # lowpower: minimal GPU power draw. 4/24 layers on the GPU, 2 CPU threads,
 # small batches: cuts GPU work per token so clocks/temperature can recover.
 # Used in state 4 (THERMAL_THROTTLED).
@@ -56,7 +60,7 @@ args = ["-ngl", "4", "-fa", "on", "-c", "1024", "-t", "2", "-b", "128", "-ub", "
 [policy]
 # state -> pool profile: only GPU-rooted states change the profile; CPU
 # contention is fixed with scheduler levers, GPU SM contention with admission.
-state_profile = { HEALTHY = "full", CPU_CONTENTION = "full", VRAM_PRESSURE = "reduced", GPU_COMPUTE_CONTENDED = "full", THERMAL_THROTTLED = "lowpower" }
+state_profile = { HEALTHY = "full", CPU_CONTENTION = "full_cpu_dim", VRAM_PRESSURE = "reduced", GPU_COMPUTE_CONTENDED = "full", THERMAL_THROTTLED = "lowpower" }
 # max in-flight inference requests per state (-1 = unlimited)
 admission = { HEALTHY = -1, CPU_CONTENTION = -1, VRAM_PRESSURE = 2, GPU_COMPUTE_CONTENDED = 1, THERMAL_THROTTLED = 2 }
 cpu_governor_enabled = true

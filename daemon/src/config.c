@@ -14,6 +14,8 @@ void config_defaults(thresholds_t* t)
   t->cpu_busy_exit_pct          = 70.0;
   t->llc_miss_enter_pct         = 35.0;
   t->llc_miss_exit_pct          = 15.0;
+  t->cpu_runq_lat_enter_ms      = 5.0; /* BPF runqueue-latency trigger */
+  t->cpu_runq_lat_exit_ms       = 2.0;
   t->vram_free_enter_mb         = 900.0;
   t->vram_free_exit_mb          = 1500.0;
   t->vram_other_enter_mb        = 1024.0;
@@ -46,6 +48,10 @@ static int set_key(thresholds_t* t, const char* key, const char* val)
     t->llc_miss_enter_pct = d;
   else if (strcmp(key, "llc_miss_exit_pct") == 0)
     t->llc_miss_exit_pct = d;
+  else if (strcmp(key, "cpu_runq_lat_enter_ms") == 0)
+    t->cpu_runq_lat_enter_ms = d;
+  else if (strcmp(key, "cpu_runq_lat_exit_ms") == 0)
+    t->cpu_runq_lat_exit_ms = d;
   else if (strcmp(key, "vram_free_enter_mb") == 0)
     t->vram_free_enter_mb = d;
   else if (strcmp(key, "vram_free_exit_mb") == 0)

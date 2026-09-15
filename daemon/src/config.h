@@ -25,6 +25,9 @@ typedef struct
   double cpu_busy_exit_pct;
   double llc_miss_enter_pct; /* alternative trigger when LLC available */
   double llc_miss_exit_pct;
+  double cpu_runq_lat_enter_ms; /* alternative trigger: watched/system
+                                   runqueue latency EMA (BPF) */
+  double cpu_runq_lat_exit_ms;
   /* VRAM_PRESSURE (state 2) */
   double vram_free_enter_mb; /* free VRAM below this -> enter (inverted) */
   double vram_free_exit_mb;

@@ -16,6 +16,10 @@ typedef struct
   int           ncpu;
   int           llc_avail; /* 0 -> llc_miss_pct null (no CAP_PERFMON) */
   double        llc_miss_pct;
+  int           runq_lat_avail; /* 0 -> runq_lat_ms null (no CAP_BPF) */
+  double        runq_lat_ms;
+  int           watched_runq_lat_avail; /* 0 -> null (no BPF or no pool pids) */
+  double        watched_runq_lat_ms;
 } cpu_metrics_t;
 
 /* One JSONL row, schema of docs/INTERFACES.md section 3. */

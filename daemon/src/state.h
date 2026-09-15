@@ -29,6 +29,14 @@ typedef struct
   double busy_pct;
   int    llc_avail;
   double llc_miss_pct;
+  /* eBPF runqueue (scheduling) latency, ms. watched_* covers the daemon's
+   * own pool pids; state 1 prefers it and falls back to the system-wide
+   * value when no watched pids are registered. Both null when BPF is
+   * unavailable. */
+  int    runq_lat_avail;
+  double runq_lat_ms;
+  int    watched_runq_lat_avail;
+  double watched_runq_lat_ms;
   double util_gpu_pct;
   int    other_proc_count; /* foreign GPU processes (INTERFACES.md §3a A2) */
   double mem_free_mb;
@@ -48,6 +56,7 @@ typedef struct
   ema_t runq_ema;
   ema_t busy_ema;
   ema_t llc_ema;
+  ema_t runq_lat_ema;
   ema_t util_ema;
   ema_t mem_free_ema;
   ema_t other_mem_ema;
@@ -57,6 +66,7 @@ typedef struct
   hyst_t h_runq;
   hyst_t h_busy;
   hyst_t h_llc;
+  hyst_t h_runq_lat;
   hyst_t h_vram_free; /* inverted: active when free VRAM is LOW */
   hyst_t h_vram_other;
   hyst_t h_gpu_util;

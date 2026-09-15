@@ -174,18 +174,22 @@ static state_input_t make_input(const cpu_metrics_t* cpu, const gpu_sample_t* gp
   state_input_t in;
 
   memset(&in, 0, sizeof(in));
-  in.runq              = cpu->runq;
-  in.busy_pct          = cpu->busy_pct;
-  in.llc_avail         = cpu->llc_avail;
-  in.llc_miss_pct      = cpu->llc_miss_pct;
-  in.util_gpu_pct      = gpu->util_gpu_pct;
-  in.other_proc_count  = gpu->other_proc_count;
-  in.mem_free_mb       = (double)gpu->mem_free_mb;
-  in.other_proc_mem_mb = (double)gpu->other_proc_mem_mb;
-  in.temp_c            = gpu->temp_c;
-  in.sm_clock_mhz      = gpu->sm_clock_mhz;
-  in.sm_clock_max_mhz  = gpu->sm_clock_max_mhz;
-  in.throttle_thermal  = gpu->thermal_active;
+  in.runq                   = cpu->runq;
+  in.busy_pct               = cpu->busy_pct;
+  in.llc_avail              = cpu->llc_avail;
+  in.llc_miss_pct           = cpu->llc_miss_pct;
+  in.runq_lat_avail         = cpu->runq_lat_avail;
+  in.runq_lat_ms            = cpu->runq_lat_ms;
+  in.watched_runq_lat_avail = cpu->watched_runq_lat_avail;
+  in.watched_runq_lat_ms    = cpu->watched_runq_lat_ms;
+  in.util_gpu_pct           = gpu->util_gpu_pct;
+  in.other_proc_count       = gpu->other_proc_count;
+  in.mem_free_mb            = (double)gpu->mem_free_mb;
+  in.other_proc_mem_mb      = (double)gpu->other_proc_mem_mb;
+  in.temp_c                 = gpu->temp_c;
+  in.sm_clock_mhz           = gpu->sm_clock_mhz;
+  in.sm_clock_max_mhz       = gpu->sm_clock_max_mhz;
+  in.throttle_thermal       = gpu->thermal_active;
   return in;
 }
 
@@ -308,9 +312,18 @@ static int run_real(const args_t* a, const thresholds_t* th)
     cpu.ncpu             = proc.ncpu;
     if (ebpf_cpu_available(ebpf))
     {
-      double r      = ebpf_cpu_ctx_rate(ebpf);
+      double     r = ebpf_cpu_ctx_rate(ebpf);
+      runq_lat_t sys, watched;
+
       cpu.ctx_avail = r >= 0.0;
       cpu.ctx_per_s = (long)r;
+      if (ebpf_cpu_runq_lat(ebpf, &sys, &watched) == 0)
+      {
+        cpu.runq_lat_avail         = 1;
+        cpu.runq_lat_ms            = sys.avg_ms;
+        cpu.watched_runq_lat_avail = exclude.n > 0;
+        cpu.watched_runq_lat_ms    = watched.avg_ms;
+      }
     }
     if (perf.available)
     {
@@ -318,6 +331,7 @@ static int run_real(const args_t* a, const thresholds_t* th)
       cpu.llc_avail    = cpu.llc_miss_pct >= 0.0;
     }
     pidset_load(&exclude, a->exclude_pid_file);
+    ebpf_cpu_set_watched(ebpf, &exclude);
     nvml_gpu_sample(&gpu, &exclude);
     run_cycle(&sm, &shm, &tel, &cpu, &gpu, &prev_state);
     pidset_free(&exclude);
@@ -341,9 +355,18 @@ static int run_real(const args_t* a, const thresholds_t* th)
         cpu.ncpu             = proc.ncpu;
         if (ebpf_cpu_available(ebpf))
         {
-          double r      = ebpf_cpu_ctx_rate(ebpf);
+          double     r = ebpf_cpu_ctx_rate(ebpf);
+          runq_lat_t sys, watched;
+
           cpu.ctx_avail = r >= 0.0;
           cpu.ctx_per_s = (long)r;
+          if (ebpf_cpu_runq_lat(ebpf, &sys, &watched) == 0)
+          {
+            cpu.runq_lat_avail         = 1;
+            cpu.runq_lat_ms            = sys.avg_ms;
+            cpu.watched_runq_lat_avail = exclude.n > 0;
+            cpu.watched_runq_lat_ms    = watched.avg_ms;
+          }
         }
         if (perf.available)
         {
@@ -355,9 +378,11 @@ static int run_real(const args_t* a, const thresholds_t* th)
       if (now >= next_nvml)
       {
         /* Re-read the own-pool PID exclusion file every NVML cycle
-         * (INTERFACES.md §3a); missing/malformed file = empty set. */
+         * (INTERFACES.md §3a); missing/malformed file = empty set. The same
+         * set feeds the BPF watched-pid map (runqueue-latency attribution). */
         pidset_free(&exclude);
         pidset_load(&exclude, a->exclude_pid_file);
+        ebpf_cpu_set_watched(ebpf, &exclude);
         nvml_gpu_sample(&gpu, &exclude);
         run_cycle(&sm, &shm, &tel, &cpu, &gpu, &prev_state);
         next_nvml = now + a->nvml_interval_ms;
