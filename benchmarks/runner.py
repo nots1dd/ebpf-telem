@@ -48,8 +48,11 @@ COOLDOWN_S = 10.0
 # Minimum free VRAM required before starting a rep; guards against a leaked
 # noise process silently corrupting the whole run.
 MIN_FREE_VRAM_MB = 3000
-STATIC_HEALTH_TIMEOUT_S = 30.0
-ADAPTIVE_HEALTH_TIMEOUT_S = 45.0  # controller spawns 3 pool members
+STATIC_HEALTH_TIMEOUT_S = 120.0
+# The adaptive arm spawns the whole pool sequentially; on a CPU-saturated
+# machine (e.g. cpu_contention stress already running) each model load is
+# several times slower than on an idle one.
+ADAPTIVE_HEALTH_TIMEOUT_S = 240.0
 
 
 # --- process management ------------------------------------------------------
@@ -169,7 +172,7 @@ class StaticArmContext:
                 log(f"static arm: {result['note']}")
         finally:
             stop_proc(args, proc, "static_server")
-            harness.wait_port_free(STATIC_PORT, timeout_s=10.0)
+            harness.wait_port_free(STATIC_PORT, timeout_s=30.0)
             args._procs = [(p, n) for p, n in args._procs if p is not proc]
         result["summary"] = stats.summarize_arm(result["samples"])
         return result
@@ -187,6 +190,9 @@ class AdaptiveArmContext:
         telem_path = os.path.join(
             RESULTS_DIR,
             f"telemetry_{self.scenario_name}_rep{args._rep_index}_{ts}.jsonl")
+        action_path = os.path.join(
+            RESULTS_DIR,
+            f"actions_{self.scenario_name}_rep{args._rep_index}_{ts}.jsonl")
         # remove stale shm state from any previous rep/arm: the daemon
         # recreates the state file, and a stale byte would leak the last
         # state into this arm's first poll
@@ -202,12 +208,13 @@ class AdaptiveArmContext:
                                "daemon")
         controller = popen_tracked(
             args, [sys.executable, "-m", "controller.controller",
-                   "--config", os.path.relpath(CONFIG_TOML, REPO_ROOT)],
+                   "--config", os.path.relpath(CONFIG_TOML, REPO_ROOT),
+                   "--log-file", action_path],
             "controller")
         self.telemetry_files.append(telem_path)
 
         result = {"samples": [], "telemetry_file": telem_path,
-                  "note": None}
+                  "action_log": action_path, "note": None}
         monitor = None
         try:
             base = f"http://127.0.0.1:{PROXY_PORT}"
@@ -242,7 +249,7 @@ class AdaptiveArmContext:
             stop_proc(args, controller, "controller")
             stop_proc(args, daemon, "daemon")
             for port in (PROXY_PORT, *POOL_PORTS):
-                harness.wait_port_free(port, timeout_s=10.0)
+                harness.wait_port_free(port, timeout_s=30.0)
             args._procs = [(p, n) for p, n in args._procs
                            if p not in (controller, daemon)]
         return self._finish(result, telem_path, monitor)
@@ -263,9 +270,10 @@ class AdaptiveArmContext:
 
 def parse_telemetry(path):
     """Parse a daemon telemetry JSONL (INTERFACES section 3): state transition
-    count, peak temperature, seconds with thermal_active true."""
+    count, peak temperature, seconds with thermal_active true, and how many
+    rows carried a live LLC miss signal (cpu.llc_miss_pct non-null)."""
     out = {"transitions": 0, "peak_temp_c": None, "throttle_s": 0.0,
-           "samples": 0}
+           "samples": 0, "llc_samples": 0}
     prev_state = None
     prev_ts = None
     try:
@@ -279,6 +287,9 @@ def parse_telemetry(path):
                 except json.JSONDecodeError:
                     continue
                 out["samples"] += 1
+                cpu = row.get("cpu") or {}
+                if cpu.get("llc_miss_pct") is not None:
+                    out["llc_samples"] += 1
                 state = row.get("state")
                 if prev_state is not None and state != prev_state:
                     out["transitions"] += 1
@@ -364,6 +375,9 @@ def print_summary(result):
     print("\n" + "=" * 72)
     print(f"SCENARIO: {result['scenario']}   reps={len(result['reps'])}   "
           f"primary={s['primary_metric']}")
+    if not result.get("valid", True):
+        print("*** RUN INVALID: required LLC telemetry missing "
+              "(llc_miss_pct=null) - numbers are not cache-aware ***")
     print("=" * 72)
     hdr = f"{'arm':<10}{'n':>6}{'avail':>8}{'tok/s':>9}{'P50ms':>9}" \
           f"{'P95ms':>9}{'P99ms':>9}"
@@ -480,6 +494,17 @@ def main(argv=None):
             rep["transitions"] = rep.get("adaptive", {}).get(
                 "transitions", 0)
             rep["dead_ms"] = rep.get("adaptive", {}).get("dead_ms", 0.0)
+            if spec.get("requires_llc"):
+                telem = rep.get("adaptive", {}).get("telemetry") or {}
+                llc_ok = telem.get("llc_samples", 0) > 0
+                rep["llc_telemetry_ok"] = llc_ok
+                if not llc_ok:
+                    result["valid"] = False
+                    log("ERROR: this scenario requires live LLC counters but "
+                        "the daemon emitted llc_miss_pct=null for the entire "
+                        "adaptive arm - run is INVALID. Fix permissions: "
+                        "sudo setcap cap_perfmon+ep daemon/ebpf-telem-daemon "
+                        "(see scripts/setup.sh --with-caps)")
             result["reps"].append(rep)
             log(f"rep {rep_i} done: transitions={rep['transitions']} "
                 f"dead_ms={rep['dead_ms']:.0f}")
@@ -491,6 +516,7 @@ def main(argv=None):
     finally:
         cleanup_all(args)
 
+    result.setdefault("valid", True)
     result["stats"] = stats.paired_analysis(result["reps"],
                                             metric=spec["primary_metric"])
     output = args.output or os.path.join(
@@ -502,6 +528,12 @@ def main(argv=None):
     result["_output_path"] = output
 
     print_summary(result)
+    if not result["valid"]:
+        print("\n*** RUN INVALID: required LLC telemetry was unavailable. ***",
+              file=sys.stderr)
+        print("*** Do not cite these numbers as a cache-aware experiment. ***",
+              file=sys.stderr)
+        return 3
     return 0
 
 

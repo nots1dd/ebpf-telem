@@ -51,10 +51,13 @@ int state_update(state_machine_t* sm, const state_input_t* in)
   ema_update(&sm->busy_ema, in->busy_pct);
   if (in->llc_avail)
     ema_update(&sm->llc_ema, in->llc_miss_pct);
-  ema_update(&sm->util_ema, in->util_gpu_pct);
-  ema_update(&sm->mem_free_ema, in->mem_free_mb);
-  ema_update(&sm->other_mem_ema, in->other_proc_mem_mb);
-  ema_update(&sm->temp_ema, in->temp_c);
+  if (in->gpu_avail)
+  {
+    ema_update(&sm->util_ema, in->util_gpu_pct);
+    ema_update(&sm->mem_free_ema, in->mem_free_mb);
+    ema_update(&sm->other_mem_ema, in->other_proc_mem_mb);
+    ema_update(&sm->temp_ema, in->temp_c);
+  }
 
   /* State 1 CPU_CONTENTION: (runq AND busy) OR llc (if available) OR
    * runqueue latency (if available: watched pool pids preferred, system
@@ -75,24 +78,31 @@ int state_update(state_machine_t* sm, const state_input_t* in)
     a1 = dwell_update(&sm->d_cpu, (h_runq && h_busy) || h_llc || h_lat);
   }
 
-  /* State 2 VRAM_PRESSURE: free VRAM low OR other-process VRAM high. */
+  /* State 2 VRAM_PRESSURE: free VRAM low OR other-process VRAM high.
+   * Skipped when NVML is absent: zeroed GPU fields must not masquerade as
+   * zero free VRAM. */
+  if (in->gpu_avail)
   {
     int h_free  = hyst_update(&sm->h_vram_free, sm->mem_free_ema.value);
     int h_other = hyst_update(&sm->h_vram_other, sm->other_mem_ema.value);
     a2          = dwell_update(&sm->d_vram, h_free || h_other);
   }
+  else
+    a2 = 0;
 
   /* State 3 GPU_COMPUTE_CONTENDED: SM utilization high AND (per amendment
    * A2) at least one foreign GPU process present, so our own inference
    * load at ~100% util does not count as contention. */
   {
-    int h_util  = hyst_update(&sm->h_gpu_util, sm->util_ema.value);
+    int h_util  = in->gpu_avail
+                  ? hyst_update(&sm->h_gpu_util, sm->util_ema.value) : 0;
     int foreign = !th->gpu_contend_requires_other || in->other_proc_count > 0;
     a3          = dwell_update(&sm->d_gpu, h_util && foreign);
   }
 
   /* State 4 THERMAL_THROTTLED: throttle bits OR temp high OR clock
    * evidence (sm_clock < frac*max while util > 50%). */
+  if (in->gpu_avail)
   {
     int h_temp   = hyst_update(&sm->h_temp, sm->temp_ema.value);
     int clock_ev = in->sm_clock_max_mhz > 0.0 &&
@@ -100,6 +110,8 @@ int state_update(state_machine_t* sm, const state_input_t* in)
                    sm->util_ema.value > 50.0;
     a4           = dwell_update(&sm->d_thermal, in->throttle_thermal || h_temp || clock_ev);
   }
+  else
+    a4 = 0;
 
   /* Priority (highest first): 4, 2, 3, 1, 0. */
   if (a4)

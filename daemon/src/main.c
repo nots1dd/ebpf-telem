@@ -169,7 +169,8 @@ static int parse_args(int argc, char** argv, args_t* a)
 }
 
 /* Build the state-machine input from the latest metric samples. */
-static state_input_t make_input(const cpu_metrics_t* cpu, const gpu_sample_t* gpu)
+static state_input_t make_input(const cpu_metrics_t* cpu, const gpu_sample_t* gpu,
+                                int gpu_avail)
 {
   state_input_t in;
 
@@ -190,15 +191,16 @@ static state_input_t make_input(const cpu_metrics_t* cpu, const gpu_sample_t* gp
   in.sm_clock_mhz           = gpu->sm_clock_mhz;
   in.sm_clock_max_mhz       = gpu->sm_clock_max_mhz;
   in.throttle_thermal       = gpu->thermal_active;
+  in.gpu_avail              = gpu_avail;
   return in;
 }
 
 /* One decision cycle: state eval, shm byte, telemetry row. Shared by real
  * and simulate modes. */
 static void run_cycle(state_machine_t* sm, shm_t* shm, telemetry_t* tel, const cpu_metrics_t* cpu,
-                      const gpu_sample_t* gpu, int* prev_state)
+                      const gpu_sample_t* gpu, int gpu_avail, int* prev_state)
 {
-  state_input_t   in = make_input(cpu, gpu);
+  state_input_t   in = make_input(cpu, gpu, gpu_avail);
   telemetry_row_t row;
   int             state = state_update(sm, &in);
 
@@ -253,7 +255,7 @@ static int run_simulate(const args_t* a, const thresholds_t* th)
       break; /* EOF: clean exit */
     if (rc < 0)
       continue; /* bad line already reported */
-    run_cycle(&sm, &shm, &tel, &cpu, &gpu, &prev_state);
+    run_cycle(&sm, &shm, &tel, &cpu, &gpu, 1, &prev_state);
     if (a->once)
       break;
     sleep_ms(sleep_amt);
@@ -277,13 +279,17 @@ static int run_real(const args_t* a, const thresholds_t* th)
   gpu_sample_t    gpu;
   pidset_t        exclude;
   int             prev_state = STATE_HEALTHY;
+  int             gpu_ok;
 
   memset(&cpu, 0, sizeof(cpu));
   memset(&gpu, 0, sizeof(gpu));
   memset(&exclude, 0, sizeof(exclude));
 
-  if (nvml_gpu_init() != 0)
-    return EXIT_NVML;
+  /* NVML degrades like perf/eBPF: without a GPU/driver the CPU-side
+   * telemetry and states must still work (zeroed GPU fields, gpu_avail=0). */
+  gpu_ok = (nvml_gpu_init() == 0);
+  if (!gpu_ok)
+    fprintf(stderr, "nvml: degraded: GPU telemetry unavailable\n");
   if (proc_cpu_init(&proc) != 0)
   {
     fprintf(stderr, "proc: /proc/stat init failed\n");
@@ -332,8 +338,9 @@ static int run_real(const args_t* a, const thresholds_t* th)
     }
     pidset_load(&exclude, a->exclude_pid_file);
     ebpf_cpu_set_watched(ebpf, &exclude);
-    nvml_gpu_sample(&gpu, &exclude);
-    run_cycle(&sm, &shm, &tel, &cpu, &gpu, &prev_state);
+    if (gpu_ok)
+      nvml_gpu_sample(&gpu, &exclude);
+    run_cycle(&sm, &shm, &tel, &cpu, &gpu, gpu_ok, &prev_state);
     pidset_free(&exclude);
   }
   else
@@ -383,8 +390,9 @@ static int run_real(const args_t* a, const thresholds_t* th)
         pidset_free(&exclude);
         pidset_load(&exclude, a->exclude_pid_file);
         ebpf_cpu_set_watched(ebpf, &exclude);
-        nvml_gpu_sample(&gpu, &exclude);
-        run_cycle(&sm, &shm, &tel, &cpu, &gpu, &prev_state);
+        if (gpu_ok)
+          nvml_gpu_sample(&gpu, &exclude);
+        run_cycle(&sm, &shm, &tel, &cpu, &gpu, gpu_ok, &prev_state);
         next_nvml = now + a->nvml_interval_ms;
       }
 
@@ -401,7 +409,8 @@ static int run_real(const args_t* a, const thresholds_t* th)
   perf_llc_destroy(&perf);
   ebpf_cpu_destroy(ebpf);
   proc_cpu_destroy(&proc);
-  nvml_gpu_shutdown();
+  if (gpu_ok)
+    nvml_gpu_shutdown();
   return 0;
 }
 

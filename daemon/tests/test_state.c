@@ -70,6 +70,7 @@ static state_input_t base(void)
   in.sm_clock_mhz           = 1785;
   in.sm_clock_max_mhz       = 1785;
   in.throttle_thermal       = 0;
+  in.gpu_avail              = 1;
   return in;
 }
 
@@ -371,6 +372,25 @@ static void test_state_machine_exit_dwell_delays_exit(void)
                                                          5 sustained clears reached */
 }
 
+static void test_state_machine_gpu_absent_no_false_states(void)
+{
+  state_input_t in = base();
+
+  setup();
+  /* NVML absent: all GPU fields read zero. Zeroed mem_free must NOT look
+   * like zero free VRAM; util/temp/clock paths must stay inert too. */
+  in.gpu_avail    = 0;
+  in.mem_free_mb  = 0;
+  in.temp_c       = 0;
+  in.sm_clock_mhz = 0;
+  in.sm_clock_max_mhz = 0;
+  CHECK(feed(&in, 12) == STATE_HEALTHY);
+  /* CPU path still works with GPU unavailable. */
+  in.runq     = 20;
+  in.busy_pct = 95;
+  CHECK(feed(&in, 12) == STATE_CPU_CONTENTION);
+}
+
 int main(void)
 {
   RUN(test_state_machine_healthy_when_nominal);
@@ -395,6 +415,7 @@ int main(void)
   RUN(test_state_machine_thermal_priority);
   RUN(test_state_machine_priority_vram_over_gpu_cpu);
   RUN(test_state_machine_priority_gpu_over_cpu);
+  RUN(test_state_machine_gpu_absent_no_false_states);
   RUN(test_state_machine_exit_dwell_delays_exit);
 
   printf("test_state: %d failures\n", g_total_fail);
