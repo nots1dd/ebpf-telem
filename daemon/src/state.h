@@ -45,6 +45,10 @@ typedef struct
   double sm_clock_mhz;
   double sm_clock_max_mhz;
   int    throttle_thermal; /* NVML SW/HW thermal slowdown bits active */
+  /* gpu_avail=0 means NVML is absent (no driver/GPU): the VRAM/GPU/thermal
+   * paths are skipped entirely so zeroed GPU fields cannot trigger false
+   * VRAM_PRESSURE; the CPU paths still work. Mirrors llc_avail. */
+  int    gpu_avail;
 } state_input_t;
 
 typedef struct

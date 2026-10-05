@@ -109,6 +109,15 @@ def cpu_contention(args, static_ctx, adaptive_ctx):
     return _run_arms(args, static_ctx, adaptive_ctx, noise_procs=[hog])
 
 
+def cpu_spin_contention(args, static_ctx, adaptive_ctx):
+    """cpu_hog 8 threads in spin mode (pure scheduling contention, no cache
+    footprint) during both arms. Contrast with cpu_contention: affinity
+    isolation should recover much more here because the interference is CPU
+    time, not shared-LLC pollution. Primary metric: mean_tok_s."""
+    hog = start_cpu_hog(args, threads=8, mode="spin", size_mb=64)
+    return _run_arms(args, static_ctx, adaptive_ctx, noise_procs=[hog])
+
+
 def vram_pressure(args, static_ctx, adaptive_ctx):
     """gpu_burn holds 3200 MB, started FIRST and held for the whole rep.
 
@@ -170,6 +179,7 @@ SCENARIOS = {
         "default_concurrency": None,
         "needs_gpu_noise": False,
         "needs_cpu_hog": False,
+        "requires_llc": False,
     },
     "cpu_contention": {
         "fn": cpu_contention,
@@ -180,6 +190,19 @@ SCENARIOS = {
         "default_concurrency": None,
         "needs_gpu_noise": False,
         "needs_cpu_hog": True,
+        "requires_llc": True,
+    },
+    "cpu_spin_contention": {
+        "fn": cpu_spin_contention,
+        "description": "cpu_hog 8 threads spin mode (scheduling contention "
+                       "only, no LLC traffic); contrast with cpu_contention "
+                       "to separate scheduler vs cache interference",
+        "primary_metric": "mean_tok_s",
+        "default_duration": None,
+        "default_concurrency": None,
+        "needs_gpu_noise": False,
+        "needs_cpu_hog": True,
+        "requires_llc": False,
     },
     "vram_pressure": {
         "fn": vram_pressure,
@@ -191,6 +214,7 @@ SCENARIOS = {
         "default_concurrency": None,
         "needs_gpu_noise": True,
         "needs_cpu_hog": False,
+        "requires_llc": False,
     },
     "gpu_contention": {
         "fn": gpu_contention,
@@ -202,6 +226,7 @@ SCENARIOS = {
         "default_concurrency": 4,
         "needs_gpu_noise": True,
         "needs_cpu_hog": False,
+        "requires_llc": False,
     },
     "thermal": {
         "fn": thermal,
@@ -213,6 +238,7 @@ SCENARIOS = {
         "default_concurrency": None,
         "needs_gpu_noise": True,
         "needs_cpu_hog": False,
+        "requires_llc": False,
     },
     "mixed": {
         "fn": mixed,
@@ -223,5 +249,6 @@ SCENARIOS = {
         "default_concurrency": None,
         "needs_gpu_noise": True,
         "needs_cpu_hog": True,
+        "requires_llc": True,
     },
 }
