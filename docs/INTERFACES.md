@@ -8,8 +8,14 @@ needed, change this file first.
 
 ```
 0 HEALTHY                 all metrics nominal
-1 CPU_CONTENTION          host CPU saturated / runqueue pressure (LLC miss high if
-                          measurable, or runqueue scheduling latency high via eBPF)
+1 CPU_CONTENTION          the inference server is CPU-active AND measurably starved:
+                          gate (watched pool CPU% >= 150% SUSTAINED 500 ms - GPU
+                          prompt bursts are shorter and must not trip it) AND injury
+                          (watched runqueue latency / watched LLC misses high, legacy
+                          runq+busy, or at least one foreign CPU hog). The hog signal
+                          is remediation-independent: a contained hog is still hungry,
+                          so state 1 does not flap when containment works.
+                          With no watched pool registered, the gate passes (legacy).
 2 VRAM_PRESSURE           other processes hold VRAM; free VRAM below what the full profile needs
 3 GPU_COMPUTE_CONTENDED   GPU SMs saturated by other compute work
 4 THERMAL_THROTTLED       NVML throttle reasons active, or temp/clock evidence of thermal limit
@@ -49,8 +55,15 @@ use `null` when a metric is unavailable, e.g. no CAP_PERFMON):
     "llc_miss_pct": 12.3,      // perf LLC misses/references (null if not permitted)
     "runq_lat_ms": 0.42,       // eBPF: avg wakeup->scheduled latency, all tasks
                                // (null if BPF unavailable)
-    "watched_runq_lat_ms": 0.31 // same, pool-member pids only (null if BPF
+    "watched_runq_lat_ms": 0.31, // same, pool-member pids only (null if BPF
                                // unavailable or no watched pids registered)
+    "watched_cpu_pct": 96.2,   // watched pool CPU, percent of ONE core
+                               // (/proc/<pid>/stat utime+stime deltas; null if
+                               // no watched pids registered)
+    "watched_llc_miss_pct": 8.1, // per-pid perf LLC misses/refs, watched pids
+                               // (null if perf denied or no watched pids)
+    "foreign_hog_count": 1     // non-pool processes using > 50% of a core
+                               // (/proc scan every ~300 ms; always present)
   },
   "gpu": {
     "temp_c": 41,
@@ -138,13 +151,17 @@ failure, 3 unexpected internal error.
 Plain text, one sample per line, `key=value` pairs separated by spaces. Keys:
 `runq busy_pct llc_miss_pct temp_c sm_clock_mhz util_gpu_pct mem_used_mb
 other_proc_mem_mb other_proc_count throttle_reasons runq_lat_ms
-watched_runq_lat_ms sleep_ms`. `sleep_ms` controls pacing.
+watched_runq_lat_ms watched_cpu_pct watched_llc_miss_pct foreign_hog_count
+sleep_ms`.
+`sleep_ms` controls pacing.
 Unspecified keys keep their previous value. `#` starts a comment. The simulator
 feeds these through the SAME filter + state-machine code path as real metrics.
-`llc_miss_pct`, `runq_lat_ms` and `watched_runq_lat_ms` report as unavailable
-(null) until their key appears at least once; `runq_lat_ms` alone (no
-`watched_runq_lat_ms`) exercises the system-latency fallback of the state-1
-trigger.
+`llc_miss_pct`, `runq_lat_ms`, `watched_runq_lat_ms`, `watched_cpu_pct` and
+`watched_llc_miss_pct` report as unavailable (null) until their key appears at
+least once; `foreign_hog_count` is always available and defaults to 0;
+omitting `watched_cpu_pct` exercises the empty-watch-set gate
+bypass, omitting `watched_runq_lat_ms`/`watched_llc_miss_pct` exercises the
+system-metric fallbacks.
 
 Example:
 ```
@@ -159,11 +176,26 @@ temp_c=60 throttle_reasons=0x0 sleep_ms=1000
 Flat `key = value`, `#` comments. Keys (defaults shown):
 
 ```
-# CPU_CONTENTION (state 1): enter when runq_ema >= cpu_runq_enter AND
-# busy_ema >= cpu_busy_enter_pct; if LLC available, llc_miss_ema >= llc_miss_enter_pct
-# is an alternative trigger; likewise runqueue latency (watched pool pids
-# preferred, system-wide fallback) is an alternative trigger when BPF is
-# available. Any one sufficient; exit when ALL active paths clear.
+# CPU_CONTENTION (state 1) = GATE AND INJURY (cpu_require_server_busy=1).
+# Gate: watched pool CPU% EMA >= cpu_watch_busy_enter_pct sustained for
+# cpu_watch_enter_dwell_cycles CONSECUTIVE NVML cycles (default 10 x 50 ms =
+# 500 ms; GPU-inference prompt bursts spike ~220% for < 500 ms, CPU-inference
+# decode sustains 200-400% for seconds - the dwell separates them). The gate
+# counter resets when the level drops below enter. Gate closes when the EMA
+# drops below cpu_watch_busy_exit_pct for exit_dwell_cycles cycles.
+# Injury (any): watched runqueue latency EMA >=
+# cpu_runq_lat_enter_ms, OR watched LLC miss EMA >= llc_miss_enter_pct, OR the
+# legacy system path (runq_ema >= cpu_runq_enter AND busy_ema >=
+# cpu_busy_enter_pct), OR foreign_hog_count >= 1 (raw presence signal, no EMA;
+# exits at 0; remediation-independent: a contained hog is still at 100% of its
+# allotted core). Watched metrics fall back to system-wide values when
+# unavailable. Empty watched set -> gate passes (legacy standalone behavior).
+# cpu_require_server_busy = 0 restores the pre-gate behavior exactly.
+# Exit: gate below exit threshold OR all injury paths cleared (dwell-timed).
+cpu_require_server_busy = 1
+cpu_watch_busy_enter_pct = 150.0
+cpu_watch_busy_exit_pct = 75.0
+cpu_watch_enter_dwell_cycles = 10
 cpu_runq_enter = 12
 cpu_runq_exit = 8
 cpu_busy_enter_pct = 90.0

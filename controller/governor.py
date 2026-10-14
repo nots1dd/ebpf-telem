@@ -56,6 +56,28 @@ def full_mask() -> set[int]:
     return set(range(os.cpu_count() or 1))
 
 
+def set_affinity_all_threads(pid: int, mask: Collection[int],
+                             proc_root: str = "/proc") -> set[int]:
+    """sched_setaffinity is per-THREAD on Linux: apply the mask to every TID
+    of the process. TIDs vanishing mid-iteration (ESRCH) and EPERM are
+    tolerated. Threads created later inherit their creator's mask, so a
+    one-time pass plus inheritance is sufficient. Returns the TIDs changed."""
+    changed: set[int] = set()
+    try:
+        tids = sorted(int(e) for e in
+                      os.listdir(os.path.join(proc_root, str(pid), "task"))
+                      if e.isdigit())
+    except OSError:
+        return changed
+    for tid in tids:
+        try:
+            os.sched_setaffinity(tid, mask)
+        except OSError:
+            continue
+        changed.add(tid)
+    return changed
+
+
 def least_loaded_cores(
     cores: Collection[Collection[int]],
     busy: Sequence[float | None],
@@ -189,6 +211,7 @@ class CPUGovernor:
         self.contain_window_s = contain_window_s
         self.ancestors = ancestor_pids(proc_root)
         self._contained: dict[int, set[int]] = {}
+        self._pinned: dict[int, set[int]] = {}
 
     def choose(self) -> list[int]:
         busy = self.telemetry.per_cpu_busy() if self.telemetry is not None else []
@@ -197,7 +220,14 @@ class CPUGovernor:
     def apply(self, pid: int) -> list[int]:
         cpus = self.choose()
         if cpus:
-            os.sched_setaffinity(pid, cpus)
+            # Record the main thread's prior mask for restore; per-thread
+            # mask divergence is collapsed to the main mask on restore.
+            if pid not in self._pinned:
+                try:
+                    self._pinned[pid] = set(os.sched_getaffinity(pid))
+                except OSError:
+                    self._pinned[pid] = full_mask()
+            set_affinity_all_threads(pid, cpus, self.proc_root)
         return cpus
 
     def contain(self, reserved: Collection[int], protected: Collection[int],
@@ -220,31 +250,25 @@ class CPUGovernor:
                 contained.append(pid)
                 continue
             try:
-                old_mask = os.sched_getaffinity(pid)
+                old_mask = set(os.sched_getaffinity(pid))
             except OSError:
                 continue
-            try:
-                os.sched_setaffinity(pid, complement)
-            except OSError:  # EPERM, ESRCH: leave the process alone
-                continue
+            changed = set_affinity_all_threads(pid, complement, self.proc_root)
+            if not changed:
+                continue  # process vanished or untouchable (ESRCH, EPERM)
             self._contained[pid] = old_mask
             contained.append(pid)
         return sorted(contained)
 
     def restore(self, pid: int | None) -> None:
         if pid is not None:
-            try:
-                os.sched_setaffinity(pid, full_mask())
-            except OSError:  # server already exited
-                pass
+            mask = self._pinned.pop(pid, full_mask())
+            set_affinity_all_threads(pid, mask, self.proc_root)
         self.restore_contained()
 
     def restore_contained(self) -> None:
         for pid, old_mask in self._contained.items():
-            try:
-                os.sched_setaffinity(pid, old_mask)
-            except OSError:  # process exited in the meantime
-                pass
+            set_affinity_all_threads(pid, old_mask, self.proc_root)
         self._contained.clear()
 
     def contained_pids(self) -> list[int]:

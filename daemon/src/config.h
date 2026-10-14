@@ -28,6 +28,14 @@ typedef struct
   double cpu_runq_lat_enter_ms; /* alternative trigger: watched/system
                                    runqueue latency EMA (BPF) */
   double cpu_runq_lat_exit_ms;
+  double cpu_watch_busy_enter_pct; /* gate: watched pool CPU% (of one core) */
+  double cpu_watch_busy_exit_pct;
+  int    cpu_watch_enter_dwell_cycles; /* gate enter dwell (NVML cycles):
+                                          10 = 500 ms; GPU prompt bursts are
+                                          shorter, CPU-inference decode is
+                                          seconds-sustained */
+  int cpu_require_server_busy;         /* 1 = state 1 needs gate AND injury;
+                                          0 = legacy gateless behavior */
   /* VRAM_PRESSURE (state 2) */
   double vram_free_enter_mb; /* free VRAM below this -> enter (inverted) */
   double vram_free_exit_mb;

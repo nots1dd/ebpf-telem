@@ -42,6 +42,17 @@ static int print_row(char* buf, size_t cap, const telemetry_row_t* r)
     n += snprintf(buf + n, cap - (size_t)n, "%.3f", r->cpu.watched_runq_lat_ms);
   else
     n += snprintf(buf + n, cap - (size_t)n, "null");
+  n += snprintf(buf + n, cap - (size_t)n, ",\"watched_cpu_pct\":");
+  if (r->cpu.watched_cpu_avail)
+    n += snprintf(buf + n, cap - (size_t)n, "%.1f", r->cpu.watched_cpu_pct);
+  else
+    n += snprintf(buf + n, cap - (size_t)n, "null");
+  n += snprintf(buf + n, cap - (size_t)n, ",\"watched_llc_miss_pct\":");
+  if (r->cpu.watched_llc_avail)
+    n += snprintf(buf + n, cap - (size_t)n, "%.1f", r->cpu.watched_llc_miss_pct);
+  else
+    n += snprintf(buf + n, cap - (size_t)n, "null");
+  n += snprintf(buf + n, cap - (size_t)n, ",\"foreign_hog_count\":%d", r->cpu.foreign_hog_count);
 
   n += snprintf(buf + n, cap - (size_t)n,
                 "},\"gpu\":{\"temp_c\":%u,\"sm_clock_mhz\":%u,"

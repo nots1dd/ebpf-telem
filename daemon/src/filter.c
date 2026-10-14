@@ -106,3 +106,45 @@ int filter_update(filter_t* f, double x)
 
   return dwell_update(&f->dwell, cond);
 }
+
+void gate_init(gate_t* g, double enter, double exit, int enter_cycles, int exit_cycles)
+{
+  g->enter        = enter;
+  g->exit         = exit;
+  g->enter_cycles = enter_cycles;
+  g->exit_cycles  = exit_cycles;
+  g->enter_cnt    = 0;
+  g->exit_cnt     = 0;
+  g->on           = 0;
+}
+
+int gate_update(gate_t* g, double v)
+{
+  if (!g->on)
+  {
+    if (v >= g->enter)
+    {
+      if (++g->enter_cnt >= g->enter_cycles)
+      {
+        g->on        = 1;
+        g->enter_cnt = 0;
+      }
+    }
+    else
+      g->enter_cnt = 0; /* reset below ENTER, per spec */
+  }
+  else
+  {
+    if (v < g->exit)
+    {
+      if (++g->exit_cnt >= g->exit_cycles)
+      {
+        g->on       = 0;
+        g->exit_cnt = 0;
+      }
+    }
+    else
+      g->exit_cnt = 0; /* deadband keeps the gate open */
+  }
+  return g->on;
+}

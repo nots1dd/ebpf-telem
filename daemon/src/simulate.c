@@ -25,6 +25,11 @@ struct sim_s
   int                runq_lat_seen;
   double             watched_runq_lat_ms;
   int                watched_runq_lat_seen;
+  double             watched_cpu_pct;
+  int                watched_cpu_seen;
+  double             watched_llc_miss_pct;
+  int                watched_llc_seen;
+  int                foreign_hog_count; /* always available, default 0 */
   unsigned long long throttle_reasons;
   int                lineno;
 };
@@ -79,6 +84,18 @@ static void apply_kv(sim_t* s, const char* key, const char* val)
     s->watched_runq_lat_ms   = strtod(val, NULL);
     s->watched_runq_lat_seen = 1;
   }
+  else if (strcmp(key, "watched_cpu_pct") == 0)
+  {
+    s->watched_cpu_pct  = strtod(val, NULL);
+    s->watched_cpu_seen = 1;
+  }
+  else if (strcmp(key, "watched_llc_miss_pct") == 0)
+  {
+    s->watched_llc_miss_pct = strtod(val, NULL);
+    s->watched_llc_seen     = 1;
+  }
+  else if (strcmp(key, "foreign_hog_count") == 0)
+    s->foreign_hog_count = (int)strtol(val, NULL, 10);
 }
 
 int sim_next(sim_t* s, cpu_metrics_t* cpu, gpu_sample_t* gpu, int* sleep_ms)
@@ -126,6 +143,11 @@ int sim_next(sim_t* s, cpu_metrics_t* cpu, gpu_sample_t* gpu, int* sleep_ms)
     cpu->runq_lat_ms            = s->runq_lat_ms;
     cpu->watched_runq_lat_avail = s->watched_runq_lat_seen;
     cpu->watched_runq_lat_ms    = s->watched_runq_lat_ms;
+    cpu->watched_cpu_avail      = s->watched_cpu_seen;
+    cpu->watched_cpu_pct        = s->watched_cpu_pct;
+    cpu->watched_llc_avail      = s->watched_llc_seen;
+    cpu->watched_llc_miss_pct   = s->watched_llc_miss_pct;
+    cpu->foreign_hog_count      = s->foreign_hog_count;
 
     memset(gpu, 0, sizeof(*gpu));
     gpu->temp_c            = (unsigned)s->temp_c;

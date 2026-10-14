@@ -13,7 +13,8 @@ llama-server profiles - with no server restart on the hot path.
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what and why),
 > [docs/INTERFACES.md](docs/INTERFACES.md) (contracts),
 > [docs/METHODOLOGY.md](docs/METHODOLOGY.md) (how claims are measured),
-> [docs/RESULTS.md](docs/RESULTS.md) (measured outcomes).
+> [docs/RESULTS.md](docs/RESULTS.md) (measured outcomes),
+> [docs/CPU_CONTENTION_V2.md](docs/CPU_CONTENTION_V2.md) (CPU state rework: attributed metrics, gate, CPU-inference win).
 > DESIGN.md is the original design document, kept for reference.
 
 ## Quickstart

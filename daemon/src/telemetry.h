@@ -20,6 +20,11 @@ typedef struct
   double        runq_lat_ms;
   int           watched_runq_lat_avail; /* 0 -> null (no BPF or no pool pids) */
   double        watched_runq_lat_ms;
+  int           watched_cpu_avail; /* 0 -> null (no pool pids registered) */
+  double        watched_cpu_pct;
+  int           watched_llc_avail; /* 0 -> null (no pool pids / perf denied) */
+  double        watched_llc_miss_pct;
+  int           foreign_hog_count; /* always present; 0 is valid */
 } cpu_metrics_t;
 
 /* One JSONL row, schema of docs/INTERFACES.md section 3. */

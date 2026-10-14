@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +14,31 @@ from controller.governor import (
     parse_sibling_list,
     read_topology,
     select_contain_candidates,
+    set_affinity_all_threads,
 )
+from util import REPO_ROOT, wait_until
+
+CPU_HOG = os.path.join(REPO_ROOT, "benchmarks", "noise", "cpu_hog")
+
+SPINNER = (
+    "import threading, time\n"
+    "def spin():\n"
+    "    while True:\n"
+    "        pass\n"
+    "for _ in range(3):\n"
+    "    threading.Thread(target=spin, daemon=True).start()\n"
+    "time.sleep(60)\n"
+)
+
+
+def tids_of(pid: int) -> list[int]:
+    return sorted(
+        int(e) for e in os.listdir(f"/proc/{pid}/task") if e.isdigit()
+    )
+
+
+def masks_of(pid: int) -> dict[int, set[int]]:
+    return {tid: set(os.sched_getaffinity(tid)) for tid in tids_of(pid)}
 
 
 class ParseTest(unittest.TestCase):
@@ -186,6 +211,81 @@ class ContainRealProcessTest(unittest.TestCase):
         self.assertIn(self.child.pid, would)
         self.assertEqual(set(os.sched_getaffinity(self.child.pid)), full_mask())
         self.assertEqual(self.gov.contained_pids(), [])
+
+
+class PerThreadAffinityTest(unittest.TestCase):
+    def setUp(self):
+        if set(os.sched_getaffinity(0)) != full_mask() or len(full_mask()) < 4:
+            self.skipTest("needs an unrestricted multi-CPU affinity mask")
+
+    def test_apply_pins_every_thread(self):
+        proc = subprocess.Popen([sys.executable, "-c", SPINNER],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        gov = CPUGovernor(2)
+        try:
+            self.assertTrue(wait_until(lambda: len(tids_of(proc.pid)) >= 4, 5.0),
+                            "spinner threads did not start")
+            cpus = gov.apply(proc.pid)
+            self.assertTrue(cpus)
+            expected = set(cpus)
+            for tid, mask in masks_of(proc.pid).items():
+                self.assertEqual(mask, expected,
+                                 f"thread {tid} not pinned")
+            gov.restore(proc.pid)
+            for tid, mask in masks_of(proc.pid).items():
+                self.assertEqual(mask, full_mask(),
+                                 f"thread {tid} not restored")
+        finally:
+            gov.restore(proc.pid)
+            proc.kill()
+            proc.wait(timeout=5)
+
+    def test_set_affinity_all_threads_returns_changed_tids(self):
+        proc = subprocess.Popen([sys.executable, "-c", SPINNER],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(wait_until(lambda: len(tids_of(proc.pid)) >= 4, 5.0))
+            target = {min(full_mask())}
+            changed = set_affinity_all_threads(proc.pid, target)
+            self.assertEqual(changed, set(tids_of(proc.pid)))
+            for mask in masks_of(proc.pid).values():
+                self.assertEqual(mask, target)
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    def test_set_affinity_all_threads_dead_pid(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=5)
+        self.assertEqual(set_affinity_all_threads(proc.pid, full_mask()), set())
+
+    @unittest.skipUnless(os.path.exists(CPU_HOG), "cpu_hog not built")
+    def test_contain_restricts_every_hog_thread(self):
+        hog = subprocess.Popen(
+            [CPU_HOG, "--threads", "4", "--duration", "0"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        gov = CPUGovernor(1, contain_cpu_pct=50.0, contain_window_s=0.3)
+        try:
+            self.assertTrue(wait_until(lambda: len(tids_of(hog.pid)) >= 5, 5.0),
+                            "cpu_hog worker threads did not start")
+            reserved = sorted(full_mask())[:1]
+            expected = full_mask() - set(reserved)
+            contained = gov.contain(reserved, protected=set())
+            self.assertIn(hog.pid, contained)
+            for tid, mask in masks_of(hog.pid).items():
+                self.assertEqual(mask, expected,
+                                 f"hog thread {tid} escaped containment")
+            gov.restore(None)
+            for tid, mask in masks_of(hog.pid).items():
+                self.assertEqual(mask, full_mask(),
+                                 f"hog thread {tid} not restored")
+        finally:
+            gov.restore(None)
+            hog.terminate()
+            hog.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -56,4 +56,27 @@ void filter_init(filter_t* f, double alpha, double enter, double exit, int inver
 /* Returns 1 while the pipeline output is confirmed on. */
 int filter_update(filter_t* f, double x);
 
+/*
+ * Qualified-level gate: hysteresis levels + asymmetric dwell in one
+ * primitive. Passes only after v >= enter for enter_cycles CONSECUTIVE
+ * updates (counter resets the moment v drops below enter). Once passing,
+ * stays passing until v < exit for exit_cycles consecutive updates (the
+ * deadband between exit and enter keeps the gate open). Used for the
+ * state-1 watched-CPU gate: GPU prompt bursts spike ~220% for < 500 ms,
+ * CPU-inference decode sustains 200-400% for seconds.
+ */
+typedef struct
+{
+  double enter;
+  double exit;
+  int    enter_cycles;
+  int    exit_cycles;
+  int    enter_cnt;
+  int    exit_cnt;
+  int    on;
+} gate_t;
+
+void gate_init(gate_t* g, double enter, double exit, int enter_cycles, int exit_cycles);
+int  gate_update(gate_t* g, double v);
+
 #endif /* FILTER_H */

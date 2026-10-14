@@ -37,6 +37,16 @@ typedef struct
   double runq_lat_ms;
   int    watched_runq_lat_avail;
   double watched_runq_lat_ms;
+  /* watched pool-member CPU% (of one core) and per-pid LLC miss rate.
+   * watched_cpu_avail=0 means no watched pids registered (empty set). */
+  int    watched_cpu_avail;
+  double watched_cpu_pct;
+  int    watched_llc_avail;
+  double watched_llc_miss_pct;
+  /* foreign CPU hogs (non-pool processes > 50% of a core). Always
+   * available; 0 is a valid value. Remediation-independent injury signal:
+   * a contained hog stays hungry, so this clears only when it stops. */
+  int    foreign_hog_count;
   double util_gpu_pct;
   int    other_proc_count; /* foreign GPU processes (INTERFACES.md §3a A2) */
   double mem_free_mb;
@@ -57,6 +67,7 @@ typedef struct
   ema_t busy_ema;
   ema_t llc_ema;
   ema_t runq_lat_ema;
+  ema_t watch_cpu_ema;
   ema_t util_ema;
   ema_t mem_free_ema;
   ema_t other_mem_ema;
@@ -67,6 +78,8 @@ typedef struct
   hyst_t h_busy;
   hyst_t h_llc;
   hyst_t h_runq_lat;
+  gate_t g_watch_cpu; /* gate: watched pool busy, temporally qualified */
+  hyst_t h_hog;       /* injury: foreign hog presence (raw count) */
   hyst_t h_vram_free; /* inverted: active when free VRAM is LOW */
   hyst_t h_vram_other;
   hyst_t h_gpu_util;

@@ -61,7 +61,7 @@ perf_event_open LLC misses/refs      power (N/A on 1650 -> null)
 | State | Detection (eBPF/NVML only) | Action (cost) | Expected win |
 |---|---|---|---|
 | 0 HEALTHY | default | full profile, open admission | baseline |
-| 1 CPU_CONTENTION | runq >= 12 & busy >= 90% (or LLC miss >= 35%, or runqueue latency >= 5 ms via eBPF, watched pool pids preferred) | pin server to 3 least-loaded physical cores, contain hogs (0 ms) | keep CPU-side prompt/sampling throughput under host load |
+| 1 CPU_CONTENTION | gate: watched pool CPU% >= 150 (of one core); injury: watched runqueue latency >= 5 ms or watched LLC miss >= 35% or legacy runq >= 12 & busy >= 90%; gateless when no pool registered | pin server to 3 least-loaded physical cores, contain hogs (0 ms) | keep CPU-side prompt/sampling throughput under host load |
 | 2 VRAM_PRESSURE | free VRAM < 900 MB or other-proc VRAM > 1 GB | re-point to reduced-offload member (~0 ms, pre-warmed) | static full-offload cannot start / crashes; adaptive serves |
 | 3 GPU_COMPUTE_CONTENDED | NVML util.gpu >= 90% sustained + foreign GPU process | admission := 1 at proxy (0 ms) | +44% useful throughput under SM contention (measured) |
 | 4 THERMAL_THROTTLED | throttle reasons bits / temp >= 80 C / clock < 60% max under load | re-point to low-power member (0 ms) | lower power draw -> clocks/temp recover; sustained service |

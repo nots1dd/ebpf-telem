@@ -7,6 +7,7 @@ daemon/tests/test_filter
 daemon/tests/test_state_machine
 daemon/tests/test_state
 daemon/tests/test_pidfile
+daemon/tests/test_watch
 ebpf/vmlinux.h
 ebpf/*.skel.h
 results/

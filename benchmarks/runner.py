@@ -136,14 +136,20 @@ def log(msg):
 # --- arm contexts -------------------------------------------------------------
 
 class StaticArmContext:
-    """STATIC arm: bare llama-server, full profile, client talks directly."""
+    """STATIC arm: bare llama-server, full profile, client talks directly.
+
+    profile_args overrides the default full profile (-ngl 999 -fa on
+    -c 2048 -t 4); scenarios may set it per rep (e.g. cpu_inference uses
+    -ngl 0)."""
 
     def __init__(self, extra_args):
         self.extra_args = extra_args
+        self.profile_args = None
 
     def run_arm(self, args):
-        cmd = [SERVER_BIN, "-m", MODEL, "--port", str(STATIC_PORT),
-               "-ngl", "999", "-fa", "on", "-c", "2048", "-t", "4"]
+        profile = self.profile_args or ["-ngl", "999", "-fa", "on",
+                                        "-c", "2048", "-t", "4"]
+        cmd = [SERVER_BIN, "-m", MODEL, "--port", str(STATIC_PORT)] + profile
         cmd += self.extra_args
         proc = popen_tracked(args, cmd, "static_server")
         result = {"samples": [], "server_started": False, "note": None}
@@ -200,9 +206,10 @@ class AdaptiveArmContext:
         daemon = popen_tracked(args, [DAEMON_BIN, "--shm-path", SHM_PATH,
                                       "--telemetry-out", telem_path],
                                "daemon")
+        config = getattr(args, "controller_config", None) or CONFIG_TOML
         controller = popen_tracked(
             args, [sys.executable, "-m", "controller.controller",
-                   "--config", os.path.relpath(CONFIG_TOML, REPO_ROOT)],
+                   "--config", os.path.relpath(config, REPO_ROOT)],
             "controller")
         self.telemetry_files.append(telem_path)
 
@@ -345,8 +352,9 @@ def build_parser():
     ap.add_argument("--duration", type=float, default=None,
                     help="seconds per measurement arm "
                          "(default 30; thermal default 120)")
-    ap.add_argument("--n-predict", type=int, default=64,
-                    help="tokens per request (default 64)")
+    ap.add_argument("--n-predict", type=int, default=None,
+                    help="tokens per request (default 64; "
+                         "cpu_inference default 48)")
     ap.add_argument("--concurrency", type=int, default=None,
                     help="client concurrency (default 1; "
                          "gpu_contention default 4)")
@@ -424,6 +432,8 @@ def main(argv=None):
         args.duration = spec["default_duration"] or 30.0
     if args.concurrency is None:
         args.concurrency = spec["default_concurrency"] or 1
+    if args.n_predict is None:
+        args.n_predict = spec.get("default_n_predict") or 64
     if args.reps < 1:
         print("error: --reps must be >= 1", file=sys.stderr)
         return 2
@@ -431,6 +441,7 @@ def main(argv=None):
     # runner-managed state (scenario functions rely on these)
     args._procs = []
     args._log_fhs = []
+    args.controller_config = None
     args._rep_index = 0
     args._arm_order = ["static", "adaptive"]
     args._popen = lambda cmd, name, pipe=False: popen_tracked(

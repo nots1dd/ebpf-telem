@@ -11,8 +11,10 @@
  * temp_c sm_clock_mhz util_gpu_pct mem_used_mb other_proc_mem_mb
  * throttle_reasons sleep_ms, plus other_proc_count (amendment A2: number
  * of foreign GPU processes, drives the state-3 contention gate) and
- * runq_lat_ms / watched_runq_lat_ms (BPF runqueue-latency trigger; each
- * stays "unavailable" (null) until its key appears once).
+ * runq_lat_ms / watched_runq_lat_ms (BPF runqueue-latency trigger) and
+ * watched_cpu_pct / watched_llc_miss_pct (watched-pool CPU gate + per-pid
+ * LLC). Each stays "unavailable" (null) until its key appears once.
+ * foreign_hog_count is always available and defaults to 0.
  * Unspecified keys keep their previous value.
  * NVML/eBPF/perf are not touched in this mode; samples go through the same
  * filter + state-machine path as real metrics.

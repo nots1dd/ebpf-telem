@@ -8,7 +8,7 @@
 #   scripts/run_benchmarks.sh cpu_contention --reps 6
 #
 # Scenarios (see docs/METHODOLOGY.md):
-#   baseline_overhead  cpu_contention  vram_pressure
+#   baseline_overhead  cpu_contention  vram_pressure  cpu_inference
 #   gpu_contention     thermal         mixed
 #
 # Presets:
@@ -31,7 +31,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-SCENARIOS="baseline_overhead cpu_contention vram_pressure gpu_contention thermal mixed"
+SCENARIOS="baseline_overhead cpu_contention cpu_inference vram_pressure gpu_contention thermal mixed"
 
 usage() { sed -n '2,30p' "$0"; }
 
@@ -46,7 +46,7 @@ while [ $# -gt 0 ]; do
         --all) TARGET="all" ;;
         --quick) PRESET_ARGS+=(--reps 2 --duration 15) ;;
         --full) PRESET_ARGS+=(--reps 6) ;;  # scenario default durations
-        baseline_overhead|cpu_contention|vram_pressure|gpu_contention|thermal|mixed)
+        baseline_overhead|cpu_contention|cpu_inference|vram_pressure|gpu_contention|thermal|mixed)
             [ -z "$TARGET" ] || { echo "error: only one scenario" >&2; exit 2; }
             TARGET="$1" ;;
         *) PASSTHRU+=("$1") ;;

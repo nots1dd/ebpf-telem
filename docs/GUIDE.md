@@ -10,7 +10,8 @@ detail), [STATES_AND_PROFILES.md](STATES_AND_PROFILES.md) (state definitions,
 profile parameters, reasoning), [ARCHITECTURE.md](ARCHITECTURE.md) (design
 rationale), [INTERFACES.md](INTERFACES.md) (exact contracts),
 [METHODOLOGY.md](METHODOLOGY.md) (benchmark protocol),
-[RESULTS.md](RESULTS.md) (measured outcomes).
+[RESULTS.md](RESULTS.md) (measured outcomes),
+[CPU_CONTENTION_V2.md](CPU_CONTENTION_V2.md) (CPU state v2: attributed metrics and the CPU-inference result).
 
 ---
 

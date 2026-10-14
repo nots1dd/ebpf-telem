@@ -13,18 +13,20 @@ LDLIBS  := $(shell pkg-config --libs libbpf) -L$(NVML_LIB) -lnvidia-ml \
 
 SRCS := src/config.c src/proc_cpu.c src/ebpf_cpu.c src/perf_llc.c \
         src/nvml_gpu.c src/filter.c src/state.c src/shm.c \
-        src/telemetry.c src/simulate.c src/pidfile.c src/main.c
+        src/telemetry.c src/simulate.c src/pidfile.c src/watch.c src/main.c
 OBJS := $(SRCS:.c=.o)
 
 DAEMON := ebpf-telem-daemon
-TESTS  := tests/test_filter tests/test_state tests/test_pidfile
+TESTS  := tests/test_filter tests/test_state tests/test_pidfile tests/test_watch
 
 all: $(DAEMON)
 
 $(BPF_DIR)/llc_probe.skel.h:
 	$(MAKE) -C $(BPF_DIR)
 
-$(OBJS): src/%.o: src/%.c $(BPF_DIR)/llc_probe.skel.h
+HDRS := $(wildcard src/*.h)
+
+$(OBJS): src/%.o: src/%.c $(HDRS) $(BPF_DIR)/llc_probe.skel.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(DAEMON): $(OBJS)
@@ -40,10 +42,14 @@ tests/test_state: tests/test_state.c src/state.o src/filter.o src/config.o
 tests/test_pidfile: tests/test_pidfile.c src/pidfile.o
 	$(CC) $(CFLAGS) $^ -o $@
 
+tests/test_watch: tests/test_watch.c src/watch.o src/config.o
+	$(CC) $(CFLAGS) $^ -o $@
+
 test: $(TESTS)
 	./tests/test_filter
 	./tests/test_state
 	./tests/test_pidfile
+	./tests/test_watch
 
 clean:
 	rm -f $(OBJS) $(DAEMON) $(TESTS)

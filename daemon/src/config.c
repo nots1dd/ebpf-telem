@@ -8,27 +8,31 @@ int g_verbose = 0;
 void config_defaults(thresholds_t* t)
 {
   /* Defaults identical to docs/INTERFACES.md section 4. */
-  t->cpu_runq_enter             = 12;
-  t->cpu_runq_exit              = 8;
-  t->cpu_busy_enter_pct         = 90.0;
-  t->cpu_busy_exit_pct          = 70.0;
-  t->llc_miss_enter_pct         = 35.0;
-  t->llc_miss_exit_pct          = 15.0;
-  t->cpu_runq_lat_enter_ms      = 5.0; /* BPF runqueue-latency trigger */
-  t->cpu_runq_lat_exit_ms       = 2.0;
-  t->vram_free_enter_mb         = 900.0;
-  t->vram_free_exit_mb          = 1500.0;
-  t->vram_other_enter_mb        = 1024.0;
-  t->vram_other_exit_mb         = 256.0;
-  t->gpu_util_enter_pct         = 90.0;
-  t->gpu_util_exit_pct          = 60.0;
-  t->gpu_contend_requires_other = 1; /* INTERFACES.md §3a amendment A2 */
-  t->thermal_temp_enter_c       = 80;
-  t->thermal_temp_exit_c        = 70;
-  t->thermal_clock_frac         = 0.6;
-  t->ema_alpha                  = 0.3;
-  t->enter_dwell_cycles         = 3;
-  t->exit_dwell_cycles          = 5;
+  t->cpu_runq_enter               = 12;
+  t->cpu_runq_exit                = 8;
+  t->cpu_busy_enter_pct           = 90.0;
+  t->cpu_busy_exit_pct            = 70.0;
+  t->llc_miss_enter_pct           = 35.0;
+  t->llc_miss_exit_pct            = 15.0;
+  t->cpu_runq_lat_enter_ms        = 5.0; /* BPF runqueue-latency trigger */
+  t->cpu_runq_lat_exit_ms         = 2.0;
+  t->cpu_watch_busy_enter_pct     = 150.0; /* watched pool busy gate */
+  t->cpu_watch_busy_exit_pct      = 75.0;
+  t->cpu_watch_enter_dwell_cycles = 10; /* 10 x 50 ms = 500 ms sustained */
+  t->cpu_require_server_busy      = 1;
+  t->vram_free_enter_mb           = 900.0;
+  t->vram_free_exit_mb            = 1500.0;
+  t->vram_other_enter_mb          = 1024.0;
+  t->vram_other_exit_mb           = 256.0;
+  t->gpu_util_enter_pct           = 90.0;
+  t->gpu_util_exit_pct            = 60.0;
+  t->gpu_contend_requires_other   = 1; /* INTERFACES.md §3a amendment A2 */
+  t->thermal_temp_enter_c         = 80;
+  t->thermal_temp_exit_c          = 70;
+  t->thermal_clock_frac           = 0.6;
+  t->ema_alpha                    = 0.3;
+  t->enter_dwell_cycles           = 3;
+  t->exit_dwell_cycles            = 5;
 }
 
 static int set_key(thresholds_t* t, const char* key, const char* val)
@@ -52,6 +56,14 @@ static int set_key(thresholds_t* t, const char* key, const char* val)
     t->cpu_runq_lat_enter_ms = d;
   else if (strcmp(key, "cpu_runq_lat_exit_ms") == 0)
     t->cpu_runq_lat_exit_ms = d;
+  else if (strcmp(key, "cpu_watch_busy_enter_pct") == 0)
+    t->cpu_watch_busy_enter_pct = d;
+  else if (strcmp(key, "cpu_watch_busy_exit_pct") == 0)
+    t->cpu_watch_busy_exit_pct = d;
+  else if (strcmp(key, "cpu_watch_enter_dwell_cycles") == 0)
+    t->cpu_watch_enter_dwell_cycles = (int)l;
+  else if (strcmp(key, "cpu_require_server_busy") == 0)
+    t->cpu_require_server_busy = (int)l;
   else if (strcmp(key, "vram_free_enter_mb") == 0)
     t->vram_free_enter_mb = d;
   else if (strcmp(key, "vram_free_exit_mb") == 0)

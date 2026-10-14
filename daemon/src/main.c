@@ -16,6 +16,7 @@
 #include "simulate.h"
 #include "state.h"
 #include "telemetry.h"
+#include "watch.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -182,6 +183,11 @@ static state_input_t make_input(const cpu_metrics_t* cpu, const gpu_sample_t* gp
   in.runq_lat_ms            = cpu->runq_lat_ms;
   in.watched_runq_lat_avail = cpu->watched_runq_lat_avail;
   in.watched_runq_lat_ms    = cpu->watched_runq_lat_ms;
+  in.watched_cpu_avail      = cpu->watched_cpu_avail;
+  in.watched_cpu_pct        = cpu->watched_cpu_pct;
+  in.watched_llc_avail      = cpu->watched_llc_avail;
+  in.watched_llc_miss_pct   = cpu->watched_llc_miss_pct;
+  in.foreign_hog_count      = cpu->foreign_hog_count;
   in.util_gpu_pct           = gpu->util_gpu_pct;
   in.other_proc_count       = gpu->other_proc_count;
   in.mem_free_mb            = (double)gpu->mem_free_mb;
@@ -276,11 +282,13 @@ static int run_real(const args_t* a, const thresholds_t* th)
   cpu_metrics_t   cpu;
   gpu_sample_t    gpu;
   pidset_t        exclude;
+  watch_t         watcher;
   int             prev_state = STATE_HEALTHY;
 
   memset(&cpu, 0, sizeof(cpu));
   memset(&gpu, 0, sizeof(gpu));
   memset(&exclude, 0, sizeof(exclude));
+  watch_init(&watcher);
 
   if (nvml_gpu_init() != 0)
     return EXIT_NVML;
@@ -303,6 +311,9 @@ static int run_real(const args_t* a, const thresholds_t* th)
 
   if (a->once)
   {
+    pidset_load(&exclude, a->exclude_pid_file);
+    ebpf_cpu_set_watched(ebpf, &exclude);
+    watch_update_set(&watcher, &exclude);
     /* Let one CPU interval elapse so delta metrics are real. */
     sleep_ms(a->cpu_interval_ms);
     proc_cpu_sample(&proc);
@@ -310,6 +321,12 @@ static int run_real(const args_t* a, const thresholds_t* th)
     cpu.busy_pct         = proc.busy_pct;
     cpu.per_cpu_busy_pct = proc.per_cpu_busy_pct;
     cpu.ncpu             = proc.ncpu;
+    watch_sample(&watcher);
+    cpu.watched_cpu_avail    = exclude.n > 0;
+    cpu.watched_cpu_pct      = watcher.cpu_pct;
+    cpu.watched_llc_avail    = exclude.n > 0 && watcher.llc_avail;
+    cpu.watched_llc_miss_pct = watcher.llc_miss_pct;
+    cpu.foreign_hog_count    = watcher.foreign_hog_count;
     if (ebpf_cpu_available(ebpf))
     {
       double     r = ebpf_cpu_ctx_rate(ebpf);
@@ -330,8 +347,6 @@ static int run_real(const args_t* a, const thresholds_t* th)
       cpu.llc_miss_pct = perf_llc_sample(&perf);
       cpu.llc_avail    = cpu.llc_miss_pct >= 0.0;
     }
-    pidset_load(&exclude, a->exclude_pid_file);
-    ebpf_cpu_set_watched(ebpf, &exclude);
     nvml_gpu_sample(&gpu, &exclude);
     run_cycle(&sm, &shm, &tel, &cpu, &gpu, &prev_state);
     pidset_free(&exclude);
@@ -340,6 +355,11 @@ static int run_real(const args_t* a, const thresholds_t* th)
   {
     long long next_cpu  = now_mono_ms();
     long long next_nvml = next_cpu;
+
+    /* Prime the watch set so the first CPU cycle already attributes. */
+    pidset_load(&exclude, a->exclude_pid_file);
+    ebpf_cpu_set_watched(ebpf, &exclude);
+    watch_update_set(&watcher, &exclude);
 
     while (!g_stop)
     {
@@ -353,6 +373,12 @@ static int run_real(const args_t* a, const thresholds_t* th)
         cpu.busy_pct         = proc.busy_pct;
         cpu.per_cpu_busy_pct = proc.per_cpu_busy_pct;
         cpu.ncpu             = proc.ncpu;
+        watch_sample(&watcher);
+        cpu.watched_cpu_avail    = exclude.n > 0;
+        cpu.watched_cpu_pct      = watcher.cpu_pct;
+        cpu.watched_llc_avail    = exclude.n > 0 && watcher.llc_avail;
+        cpu.watched_llc_miss_pct = watcher.llc_miss_pct;
+        cpu.foreign_hog_count    = watcher.foreign_hog_count;
         if (ebpf_cpu_available(ebpf))
         {
           double     r = ebpf_cpu_ctx_rate(ebpf);
@@ -379,10 +405,12 @@ static int run_real(const args_t* a, const thresholds_t* th)
       {
         /* Re-read the own-pool PID exclusion file every NVML cycle
          * (INTERFACES.md §3a); missing/malformed file = empty set. The same
-         * set feeds the BPF watched-pid map (runqueue-latency attribution). */
+         * set feeds the BPF watched-pid map (runqueue-latency attribution)
+         * and the watched-PID CPU%/LLC tracker (state-1 gate + injury). */
         pidset_free(&exclude);
         pidset_load(&exclude, a->exclude_pid_file);
         ebpf_cpu_set_watched(ebpf, &exclude);
+        watch_update_set(&watcher, &exclude);
         nvml_gpu_sample(&gpu, &exclude);
         run_cycle(&sm, &shm, &tel, &cpu, &gpu, &prev_state);
         next_nvml = now + a->nvml_interval_ms;
@@ -398,6 +426,7 @@ static int run_real(const args_t* a, const thresholds_t* th)
   telemetry_close(&tel);
   shm_close(&shm);
   pidset_free(&exclude);
+  watch_destroy(&watcher);
   perf_llc_destroy(&perf);
   ebpf_cpu_destroy(ebpf);
   proc_cpu_destroy(&proc);

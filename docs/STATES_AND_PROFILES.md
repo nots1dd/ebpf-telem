@@ -24,16 +24,19 @@ unlimited admission.
 
 | | |
 |---|---|
-| Enter | runq_ema >= 12 **and** busy_ema >= 90%, sustained 3 cycles (30 ms). If LLC counters are available (CAP_PERFMON): llc_miss_ema >= 35% is an alternative trigger |
-| Exit | runq_ema < 8 (or busy < 70% / LLC < 15%), sustained 5 cycles |
-| Signals | `/proc/stat` runqueue + busy% (unprivileged); eBPF ctx-switch rate + perf LLC misses when caps allow |
-| Action | governor: pin server to 3 least-loaded physical cores, contain hogs to the rest; profile stays `full`; admission unlimited |
+| Gate | the pool is actually doing CPU work: watched-pid CPU >= 150% of one core, sustained 500 ms (exits below 75%). GPU-bound decode stays under ~100% with sub-500 ms prompt bursts, so the state **only fires when inference is running on the CPU** |
+| Injury (any) | watched per-thread runqueue latency >= 5 ms (eBPF); watched per-PID LLC miss >= 35% (perf, unprivileged); system runq >= 12 AND busy >= 90%; foreign CPU hog present (`foreign_hog_count >= 1`) |
+| Exit | gate closes OR all injuries clear, sustained 5 cycles |
+| Signals | per-pid /proc CPU, per-pid perf LLC, eBPF runqueue latency, /proc hog scan - all attributed to the pool PIDs from the exclusion file |
+| Action | governor: pin all server threads to 3 least-loaded physical cores, contain all hog threads to the rest; profile per config; admission unlimited |
 
-Reasoning: host CPU contention starves llama.cpp's prompt processing and
-kernel-submission threads. The fix is scheduling, not a different server
-config, so the profile does not change. runq >= 12 on an 8-CPU machine means
-~1.5 runnable tasks per core - real contention, not a burst. (Thresholds
-scale with core count; tune `cpu_runq_enter` on bigger hosts.)
+Reasoning: only acted on when our own server is both CPU-busy and starved.
+Measured result with CPU inference (`-ngl 0`) under an 8-thread spin hog:
+4.8 -> 26.7 tok/s (+456%). Full analysis, metric rationale, and the bugs
+found on the way (per-thread affinity, jiffy quantization, remediation
+feedback loop): [CPU_CONTENTION_V2.md](CPU_CONTENTION_V2.md).
+`cpu_require_server_busy = 0` in the daemon config restores the old
+gateless behavior.
 
 ### 2 - VRAM_PRESSURE
 

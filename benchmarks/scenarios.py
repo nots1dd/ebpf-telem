@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import threading
 
 from benchmarks import harness
@@ -148,6 +149,39 @@ def thermal(args, static_ctx, adaptive_ctx):
     return rep
 
 
+def _write_cpu_inference_config():
+    """Rewrite every profile in config/ebpf-telem.toml to CPU inference
+    (-ngl 0, -t 4), keeping ports and policy identical. Writes to
+    results/scenario_cpu_inference.toml and returns the path."""
+    src = os.path.join(REPO_ROOT, "config", "ebpf-telem.toml")
+    dst = os.path.join(REPO_ROOT, "results", "scenario_cpu_inference.toml")
+    with open(src, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    out = []
+    for line in lines:
+        if re.match(r"\s*args\s*=", line):
+            line = re.sub(r'(?<="-ngl", ")[^"]+(?=")', "0", line)
+            line = re.sub(r'(?<="-t", ")[^"]+(?=")', "4", line)
+        out.append(line)
+    with open(dst, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+    return dst
+
+
+def cpu_inference(args, static_ctx, adaptive_ctx):
+    """CPU inference (-ngl 0) under pure CPU-time theft: cpu_hog 8 threads
+    spin mode on a 4C/8T host. In the STATIC arm the hog is unconfined (no
+    controller); in the ADAPTIVE arm the state-1 actions (governor pin +
+    hog containment) have real CPU work to protect. That asymmetry IS the
+    experiment. All pool profiles are rewritten to -ngl 0 via a generated
+    controller config (ports/policy unchanged). Primary metric: mean_tok_s."""
+    args.controller_config = _write_cpu_inference_config()
+    static_ctx.profile_args = ["-ngl", "0", "-fa", "on", "-c", "1024",
+                               "-t", "4"]
+    hog = start_cpu_hog(args, threads=8, mode="spin", size_mb=1)
+    return _run_arms(args, static_ctx, adaptive_ctx, noise_procs=[hog])
+
+
 def mixed(args, static_ctx, adaptive_ctx):
     """cpu_hog + gpu_burn together. Records state transitions and checks that
     the adaptive arm has no dead window longer than 2 s."""
@@ -178,6 +212,18 @@ SCENARIOS = {
         "primary_metric": "mean_tok_s",
         "default_duration": None,
         "default_concurrency": None,
+        "needs_gpu_noise": False,
+        "needs_cpu_hog": True,
+    },
+    "cpu_inference": {
+        "fn": cpu_inference,
+        "description": "CPU inference (-ngl 0) under cpu_hog 8 threads spin; "
+                       "governor pin + hog containment should protect "
+                       "throughput (hog unconfined in static arm)",
+        "primary_metric": "mean_tok_s",
+        "default_duration": None,
+        "default_concurrency": None,
+        "default_n_predict": 48,
         "needs_gpu_noise": False,
         "needs_cpu_hog": True,
     },
