@@ -10,14 +10,15 @@
 #      clocks, power limit) as detected on this machine.
 #   3. Daemon + controller start with the real model; the warm pool spawns
 #      and the proxy answers on :8100. A healthy baseline is measured.
-#   4. CPU contention, compared: a bare STATIC llama-server under an 8-thread
-#      cache-thrashing hog, then the ADAPTIVE stack under the same hog
-#      (state byte -> 1, server pinned to dedicated cores, hog contained).
-#   5. VRAM pressure, compared: a co-tenant grabs VRAM until only ~500 MB is
+#   4. VRAM pressure, compared: a co-tenant grabs VRAM until only ~500 MB is
 #      free (computed live). The STATIC server (HEALTHY profile) cannot
 #      (re)start - availability 0. The ADAPTIVE stack (state byte -> 2)
 #      re-points the proxy to the pre-warmed pressure profile and keeps
 #      serving.
+#   5. CPU inference contention, compared: both arms run inference on the CPU
+#      (-ngl 0) under an 8-thread spin hog. The CPU_CONTENTION gate (server
+#      must be CPU-busy) fires, the governor contains every hog thread, and
+#      the adaptive arm recovers most of the uncontended throughput.
 #   6. Verdict: a scoreboard per phase plus an overall winner, computed from
 #      the numbers just measured - not hardcoded.
 #
@@ -118,7 +119,8 @@ PY
 }
 
 start_controller() {
-    python3 -m controller.controller --config config/ebpf-telem.toml \
+    local cfg="${1:-config/ebpf-telem.toml}"
+    python3 -m controller.controller --config "$cfg" \
         >"$CTRL_LOG" 2>&1 &
     CTRL_PID=$!
     PIDS+=($CTRL_PID)
@@ -143,8 +145,8 @@ harness.wait_port_free($PROXY_PORT, timeout_s=15.0)
 PY
 }
 
-start_hog() {
-    benchmarks/noise/cpu_hog --threads 8 --mode cache --size-mb 64 --duration 0 &
+start_hog() {   # $1 = mode (spin|cache)
+    benchmarks/noise/cpu_hog --threads 8 --mode "${1:-cache}" --size-mb 64 --duration 0 &
     NOISE_PID=$!
     PIDS+=($NOISE_PID)
 }
@@ -233,54 +235,10 @@ sleep 5   # let the pool-spawn CPU burst settle so the baseline reads HEALTHY
 note "baseline state byte: $(state_byte)"
 bench $PROXY_PORT 8 baseline
 
-step "4/7 CPU contention: STATIC vs ADAPTIVE (8-thread cache-thrash hog)"
-note "expected: state byte -> 1 (CPU_CONTENTION) in the adaptive arm;"
-note "          controller pins the server to $GOVERNOR_CORES physical cores, contains the hog."
-
-# STATIC arm: bare llama-server with the HEALTHY profile's args (the
-# "static" baseline = always the healthy profile, no controller running).
-stop_controller
-note "starting bare static server on :$STATIC_PORT (profile: $HEALTHY_PROFILE, no controller)..."
-llama.cpp/build/bin/llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf \
-    --port $STATIC_PORT $STATIC_ARGS \
-    >results/demo_static_server.log 2>&1 &
-STATIC_PID=$!
-PIDS+=($STATIC_PID)
-python3 - <<PY
-import sys
-from benchmarks import harness
-if not harness.wait_health("http://127.0.0.1:$STATIC_PORT", timeout_s=60.0):
-    sys.exit("static server did not start; see results/demo_static_server.log")
-PY
-start_hog
-sleep 8   # let the hog fully load the machine
-bench $STATIC_PORT 12 cpu_static
-stop_noise
-sleep 5   # let the machine recover
-
-# ADAPTIVE arm: hog first (so the state is already 1 when the controller's
-# entry scan runs), then the adaptive stack.
-start_hog
-sleep 2
-note "starting adaptive stack (state byte should already be 1)..."
-start_controller
-if wait_state 1 10; then note "state byte: 1 (CPU_CONTENTION) - detected"; else note "state byte: $(state_byte) (expected 1; continuing)"; fi
-grep -h state_change "$CTRL_LOG" | tail -2 | sed 's/^/   ctrl: /' || true
-bench $PROXY_PORT 12 cpu_adaptive
-stop_noise
-sleep 5
-
-step "5/7 VRAM pressure: STATIC vs ADAPTIVE (co-tenant grabs VRAM)"
+step "4/7 VRAM pressure: STATIC vs ADAPTIVE (co-tenant grabs VRAM)"
 # Grab enough VRAM that only ~500 MB stays free: enough for the pressure
 # profile (already resident) but not for the HEALTHY profile to (re)start.
 # Computed live, so this works no matter how many profiles the pool holds.
-kill "$STATIC_PID" 2>/dev/null || true
-wait "$STATIC_PID" 2>/dev/null || true
-PIDS=("${PIDS[@]/$STATIC_PID}")
-python3 - <<PY
-from benchmarks import harness
-harness.wait_port_free($STATIC_PORT, timeout_s=15.0)
-PY
 FREE_MB=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)
 GRAB_MB=$(( FREE_MB - 500 ))
 if [ "$GRAB_MB" -lt 800 ]; then
@@ -329,6 +287,59 @@ bench $PROXY_PORT 12 vram_adaptive
 stop_noise
 sleep 3
 
+step "5/7 CPU inference contention: STATIC vs ADAPTIVE (-ngl 0, spin hog)"
+note "inference runs on the CPU in this phase; state 1 is gated on the server"
+note "being CPU-busy, so it fires here (and correctly stays silent for"
+note "GPU-bound serving). Expected: adaptive contains the hog per-thread and"
+note "recovers most of the uncontended throughput."
+# stop the GPU pool; this phase uses a CPU-inference pool (all -ngl 0).
+stop_controller
+CPU_TOML=$(python3 -c "from benchmarks.scenarios import _write_cpu_inference_config as f; print(f())")
+note "cpu-inference pool config: $CPU_TOML"
+
+# STATIC arm: bare CPU-inference server, no controller, hog free-running.
+note "starting bare static CPU-inference server on :$STATIC_PORT..."
+llama.cpp/build/bin/llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf \
+    --port $STATIC_PORT -ngl 0 -fa on -c 1024 -t 4 \
+    >results/demo_static_server.log 2>&1 &
+STATIC_PID=$!
+PIDS+=($STATIC_PID)
+python3 - <<PY
+import sys
+from benchmarks import harness
+if not harness.wait_health("http://127.0.0.1:$STATIC_PORT", timeout_s=60.0):
+    sys.exit("static server did not start; see results/demo_static_server.log")
+PY
+start_hog spin
+sleep 8   # let the hog fully load the machine
+bench $STATIC_PORT 12 cpu_static
+stop_noise
+
+# ADAPTIVE arm: hog first (state already 1 at controller start), then the
+# CPU-inference pool.
+kill "$STATIC_PID" 2>/dev/null || true
+wait "$STATIC_PID" 2>/dev/null || true
+PIDS=("${PIDS[@]/$STATIC_PID}")
+python3 - <<PY
+from benchmarks import harness
+harness.wait_port_free($STATIC_PORT, timeout_s=15.0)
+PY
+start_hog spin
+sleep 2
+note "starting adaptive stack with the CPU-inference pool..."
+note "(state 1 fires once serving starts: the gate requires the server to be"
+note " CPU-busy, so an idle pool correctly stays HEALTHY)"
+start_controller "$CPU_TOML"
+bench $PROXY_PORT 15 cpu_adaptive
+if grep -q '"to": 1' "$CTRL_LOG"; then
+    note "state 1 (CPU_CONTENTION) fired during serving - see the ctrl log:"
+else
+    note "state 1 did not fire (unexpected; check $CTRL_LOG)"
+fi
+grep -h state_change "$CTRL_LOG" | tail -2 | sed 's/^/   ctrl: /' || true
+stop_noise
+sleep 3
+
 step "6/7 verdict"
 python3 - "$ARMS" <<'PY'
 import json, sys
@@ -348,8 +359,8 @@ winners = []
 base = arms.get("baseline")
 if base:
     print(f"   baseline (no noise)    {'-':>13}  {'':18}{fmt(base):24}  (adaptive stack at full speed)")
-for phase, s_label, a_label in [("CPU contention", "cpu_static", "cpu_adaptive"),
-                                ("VRAM pressure", "vram_static", "vram_adaptive")]:
+for phase, s_label, a_label in [("VRAM pressure", "vram_static", "vram_adaptive"),
+                                ("CPU inference contention", "cpu_static", "cpu_adaptive")]:
     s, a = arms.get(s_label), arms.get(a_label)
     if not s or not a:
         continue
@@ -373,12 +384,13 @@ elif n_adapt > 0:
 else:
     print("   OVERALL: no adaptive win this run - check results/demo_*.log.")
 print()
-print("   Reading the result: the adaptive system cannot make a healthy GPU")
-print("   faster (nothing can), and CPU-side levers are at best a tie for a")
-print("   GPU-bound model. It wins where the hardware state itself is the")
-print("   failure mode: a co-tenant eating VRAM turns 'service is DOWN' into")
-print("   'service runs slower'. That is the point of telemetry-guided")
-print("   adaptation on constrained devices. Full evidence: docs/RESULTS.md")
+print("   Reading the result: the adaptive system cannot make healthy")
+print("   hardware faster (nothing can). It wins where the hardware state")
+print("   itself is the failure mode: a co-tenant eating VRAM turns 'service")
+print("   is DOWN' into 'service runs slower', and a CPU hog turns CPU-side")
+print("   inference from starved to nearly full speed once the governor")
+print("   contains it. Full evidence: docs/RESULTS.md and")
+print("   docs/CPU_CONTENTION_V2.md")
 PY
 
 step "7/7 summary"

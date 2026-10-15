@@ -80,7 +80,54 @@ Config keys (daemon `--config`): `cpu_watch_busy_enter_pct`,
 The per-thread bug is the big one: it explains every earlier CPU-side
 "parity" result - the levers had never actually engaged.
 
-## 5. Testing with inference on the CPU (`cpu_inference` scenario)
+## 5. The noise tool: spin vs cache mode
+
+`benchmarks/noise/cpu_hog` generates two *physically different* kinds of CPU
+noise, and the distinction is the whole story of this state. Choosing the
+wrong mode makes a benchmark prove nothing.
+
+### spin mode (`--mode spin`)
+
+Each worker thread runs a pure integer arithmetic loop
+(`acc += i * 2654435761u`, 100k iterations, repeat). It touches no memory
+beyond a few registers' worth of state.
+
+- **What it steals**: CPU *time* only. Scheduler cycles, nothing else.
+- **What it does not touch**: caches, DRAM bandwidth, memory latency.
+- **The injury**: the server's threads simply wait longer for a core
+  (runqueue latency rises).
+- **The fix**: affinity. Confine the hog's threads to fewer cores and the
+  server gets exclusive use of the rest. This is the cell of the problem
+  where the governor can win - and did (+456%).
+
+### cache mode (`--mode cache`)
+
+Each worker thread allocates its own 64 MiB buffer and strides over it in
+64-byte steps (`acc += buf[i * 64]`) - one touch per cache line, a 1M-line
+sweep per pass, per thread.
+
+- **What it steals**: the shared L3 and DRAM bandwidth. This CPU has an 8 MiB
+  L3; eight threads sweeping 512 MiB in cache-line steps evict *everything*
+  from it on every pass, no matter which core each thread runs on.
+- **The injury**: the server's cache lines are gone every time it comes back
+  to them - every access becomes a DRAM round-trip.
+- **Why affinity cannot fix it**: the L3 is shared across all cores.
+  Containment moves the hog *where* it runs, not *what it evicts*. The lever
+  for this injury is cache partitioning (resctrl / Intel CAT), which needs
+  root - see §8.
+
+### Which mode, which scenario
+
+| Scenario | Mode | Why |
+|---|---|---|
+| `cpu_inference` | spin | isolates the time-theft injury: the test of whether the governor's affinity levers work (they do) |
+| `cpu_contention` | cache | the harder memory-side injury against GPU-offloaded serving: documents that the governor correctly does *not* engage there (gate silent) and that affinity is the wrong tool |
+
+A cache-mode hog against CPU inference is also answerable in principle
+(server + hog both stream through the L3), but the honest fix is CAT, not
+affinity - left as future work rather than a fake win.
+
+## 6. Testing with inference on the CPU (`cpu_inference` scenario)
 
 `benchmarks/scenarios.py::cpu_inference` (run:
 `bash scripts/run_benchmarks.sh cpu_inference --reps 3 --duration 20`):
@@ -95,7 +142,7 @@ The per-thread bug is the big one: it explains every earlier CPU-side
 - Same paired interleaved protocol and statistics as every other scenario
   (docs/METHODOLOGY.md).
 
-## 6. Results (this hardware, reps=3, 20 s arms)
+## 7. Results (this hardware, reps=3, 20 s arms)
 
 | Scenario | Static | Adaptive | Delta | Verdict |
 |---|---|---|---|---|
@@ -121,7 +168,7 @@ foreign-hog injury is remediation-proof). Transitions logged before traffic
 starts are pool-spawn warmup (model loading is legitimately CPU-heavy); they
 cost 0 ms of dead time.
 
-## 7. Honest limits
+## 8. Honest limits
 
 - The win is for the **time-theft** injury (spin hog). A cache-thrashing hog
   poisons the shared L3 from any core; affinity cannot fix that - the lever

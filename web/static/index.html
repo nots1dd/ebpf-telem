@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ebpf-telem &mdash; adaptive LLM serving</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>ebpf-telem</h1>
+  <span class="subtitle">telemetry-guided adaptive LLM serving</span>
+  <div id="badge" class="badge state-unknown" title="">
+    <span id="badge-name">&mdash;</span>
+  </div>
+  <div id="meaning" class="meaning"></div>
+  <div class="dots">
+    <span class="dot-row">daemon <span id="dot-daemon" class="dot dot-off"></span></span>
+    <span class="dot-row">controller <span id="dot-controller" class="dot dot-off"></span></span>
+    <span class="dot-row">proxy :8100 <span id="dot-proxy" class="dot dot-off"></span></span>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden">
+  <span id="banner-text"></span>
+  <button id="banner-close" title="dismiss">&times;</button>
+</div>
+
+<main>
+  <details class="card" id="explainer">
+    <summary>What am I looking at?</summary>
+    <p>
+      This machine serves a small LLM with <code>llama.cpp</code>. A daemon
+      watches the hardware (CPU runqueue, GPU utilization, VRAM, temperature)
+      and condenses it into one of <strong>five states</strong>, written to a
+      shared-memory byte. A controller polls that byte and reacts using only
+      cheap levers: it re-points a proxy to one of several
+      <strong>pre-warmed server profiles</strong> (a &ldquo;warm pool&rdquo;),
+      limits how many inference requests may run concurrently, and pins CPU
+      work to appropriate cores. Nothing on the request path is ever
+      restarted, so adapting costs milliseconds.
+    </p>
+    <p>
+      The point of the project: when the machine itself is the problem (a
+      co-tenant eats the VRAM, a CPU hog starves the server), the adaptive
+      stack keeps serving while a static one fails or stalls.
+    </p>
+    <h3>Glossary</h3>
+    <dl class="glossary">
+      <dt>tok/s</dt><dd>generated tokens per second &mdash; the serving
+      throughput. Higher is better.</dd>
+      <dt>P50 / P95 / P99</dt><dd>request latency percentiles in milliseconds:
+      50/95/99% of requests finished within this time. The tail (P95/P99) is
+      what unlucky users experience.</dd>
+      <dt>availability</dt><dd>fraction of requests that succeeded at all
+      (0&ndash;1). Under VRAM pressure a static server can have availability
+      0: it cannot even start.</dd>
+      <dt>CI (95%)</dt><dd>bootstrap confidence interval of the paired
+      adaptive&minus;static delta. If it excludes zero, the difference is
+      unlikely to be noise.</dd>
+      <dt>Wilcoxon p</dt><dd>p-value of the Wilcoxon signed-rank test over
+      paired repetitions. Below ~0.05 means the adaptive-vs-static difference
+      is statistically significant.</dd>
+      <dt>transitions</dt><dd>how many times the daemon changed state during
+      the run. A high count can mean flapping; the filter pipeline exists to
+      keep this low.</dd>
+      <dt>dead window</dt><dd>milliseconds during which the service answered
+      no successful request at all &mdash; the cost of being down mid-run.</dd>
+    </dl>
+  </details>
+
+  <section class="card">
+    <h2>Live telemetry <span id="telem-meta" class="muted"></span></h2>
+    <div id="telemetry" class="grid">
+      <div class="muted">no telemetry (daemon not running?)</div>
+    </div>
+    <h3>Pool</h3>
+    <div id="pool" class="pool"></div>
+    <div id="gpu-line" class="muted"></div>
+  </section>
+
+  <section class="card">
+    <h2>Run</h2>
+    <div class="run-groups">
+      <div class="run-group">
+        <h3>Guided demo</h3>
+        <p class="muted">Fixed ~4 minute tour: healthy baseline, then VRAM
+        pressure and CPU-inference contention, each measured static vs
+        adaptive with a live verdict. Takes no settings - just run it.</p>
+        <button id="run-demo" class="btn">Run guided demo (~4 min)</button>
+      </div>
+      <div class="run-group">
+        <h3>Benchmark scenario</h3>
+        <p class="muted">Paired static-vs-adaptive benchmark with
+        interleaved reps and statistics. <b>The settings below apply only to
+        benchmarks</b> - the demo ignores them.</p>
+        <div class="run-controls">
+          <select id="scenario" title="which noise scenario to benchmark"></select>
+          <label title="paired repetitions (more = tighter confidence intervals, longer runtime)">reps <input id="reps" type="number" value="2" min="1" max="20"></label>
+          <label title="seconds measured per arm per rep">duration <input id="duration" type="number" value="15" min="1" max="600"> s</label>
+          <label title="how much log detail the panel shows">log
+            <select id="verbosity">
+              <option value="quiet">quiet</option>
+              <option value="normal" selected>normal</option>
+              <option value="verbose">verbose</option>
+            </select>
+          </label>
+          <button id="run-bench" class="btn">Run benchmark</button>
+        </div>
+      </div>
+    </div>
+    <div class="run-controls">
+      <button id="run-stop" class="btn btn-danger" disabled>Stop</button>
+      <button id="recover" class="btn btn-warn" title="Kill stray servers/noise/daemon/controller, free shm, verify ports">Recover</button>
+    </div>
+    <div id="verdict"></div>
+    <div id="run-status" class="muted">idle</div>
+    <pre id="run-log" class="log"></pre>
+  </section>
+
+  <section class="card">
+    <h2>Results</h2>
+    <table id="results-table">
+      <thead>
+        <tr><th>file</th><th>scenario</th><th>started</th>
+            <th>static</th><th>adaptive</th><th>&Delta;</th><th>claim</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div id="result-detail" class="detail hidden"></div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

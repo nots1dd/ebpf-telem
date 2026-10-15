@@ -30,6 +30,9 @@ sudo setcap cap_bpf,cap_perfmon+ep daemon/ebpf-telem-daemon
 # 3. Run the live demo (~4 min, static vs adaptive per phase + verdict)
 bash scripts/demo.sh
 
+# 3b. Or use the web UI (live state, telemetry, run demo/benchmarks, browse results):
+bash scripts/run_frontend.sh    # then open http://127.0.0.1:8085
+
 # 4. Or run the components by hand:
 bash scripts/run_daemon.sh &        # telemetry daemon
 bash scripts/run_controller.sh &    # controller + warm pool + proxy :8100
