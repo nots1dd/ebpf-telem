@@ -182,7 +182,6 @@ rm -f "$ARMS"
 step "1/7 preflight"
 missing=0
 for f in daemon/ebpf-telem-daemon benchmarks/noise/cpu_hog \
-         llama.cpp/build/bin/llama-server qwen2.5-0.5b-instruct-q8_0.gguf \
          config/ebpf-telem.toml triton-env/bin/python; do
     if [ -e "$f" ]; then note "[ok] $f"; else note "[MISSING] $f"; missing=1; fi
 done
@@ -192,18 +191,18 @@ if [ "$missing" -ne 0 ]; then
     exit 1
 fi
 
-step "2/7 hardware"
+step "2/7 hardware + configuration"
 hw_info
 
-# Pull everything profile-related from the TOML - nothing about profiles,
-# ports, or state mappings is hardcoded below.
-note "profiles (from config/ebpf-telem.toml):"
+# Pull everything from the TOML - binary, model, profiles, ports, state
+# mappings; nothing about them is hardcoded below.
 python3 - config/ebpf-telem.toml results/demo_cfg.env <<'PY'
 import sys, tomllib
 cfg = tomllib.load(open(sys.argv[1], "rb"))
 profiles = cfg["profiles"]
 policy = cfg["policy"]
 sp = policy["state_profile"]
+print("   profiles:")
 for name, p in profiles.items():
     states = [s for s, pn in sp.items() if pn == name]
     args = " ".join(p["args"])
@@ -211,7 +210,10 @@ for name, p in profiles.items():
 healthy_name = sp["HEALTHY"]
 vram_name = sp["VRAM_PRESSURE"]
 pool_desc = ", ".join("{} :{}".format(n, p["port"]) for n, p in profiles.items())
+srv = cfg["server"]
 lines = [
+    "SERVER_BIN=" + repr(srv["binary"]),
+    "MODEL=" + repr(srv["model"]),
     "STATIC_ARGS=" + repr(" ".join(profiles[healthy_name]["args"])),
     "HEALTHY_PROFILE=" + repr(healthy_name),
     "VRAM_PROFILE=" + repr(vram_name),
@@ -223,6 +225,9 @@ with open(sys.argv[2], "w") as f:
     f.write("\n".join(lines) + "\n")
 PY
 source results/demo_cfg.env
+for f in "$SERVER_BIN" "$MODEL"; do
+    if [ -e "$f" ]; then note "[ok] $f"; else echo "[MISSING] $f (from [server] in config/ebpf-telem.toml) - run scripts/setup.sh" >&2; exit 1; fi
+done
 
 step "3/7 start daemon + adaptive stack; healthy baseline"
 note "watch: the state byte at $SHM (0=HEALTHY 1=CPU 2=VRAM 3=GPU 4=THERMAL)"
@@ -257,7 +262,7 @@ note "state byte under pressure: $(state_byte)"
 
 # STATIC arm: try to start the HEALTHY-profile server under pressure.
 note "attempting to start the static $HEALTHY_PROFILE server under pressure..."
-llama.cpp/build/bin/llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf \
+"$SERVER_BIN" -m "$MODEL" \
     --port $STATIC_PORT $STATIC_ARGS \
     >results/demo_static_server2.log 2>&1 &
 STATIC_PID=$!
@@ -299,7 +304,7 @@ note "cpu-inference pool config: $CPU_TOML"
 
 # STATIC arm: bare CPU-inference server, no controller, hog free-running.
 note "starting bare static CPU-inference server on :$STATIC_PORT..."
-llama.cpp/build/bin/llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf \
+"$SERVER_BIN" -m "$MODEL" \
     --port $STATIC_PORT -ngl 0 -fa on -c 1024 -t 4 \
     >results/demo_static_server.log 2>&1 &
 STATIC_PID=$!

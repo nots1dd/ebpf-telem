@@ -8,14 +8,15 @@
 #      cmake, python3 >= 3.11, git. Remediation hints are distro-aware
 #      (pacman on Arch, apt on Debian/Ubuntu).
 #   2. GPU stack: nvidia-smi working, nvml.h header, libnvidia-ml.so.
+#      Optional: without them the daemon builds CPU-only (NVML=0/auto).
 #   3. Kernel features: /sys/kernel/btf/vmlinux (CO-RE), and the sysctl values
 #      that decide whether the daemon needs capabilities (see step 8).
 #   4. Python venv (triton-env/): created with python3 -m venv if missing;
 #      torch (CUDA wheel), matplotlib and python-pptx installed into it.
 #      Only the gpu_burn noise tool and scripts/make_review3_ppt.py need it;
 #      the controller, benchmarks and frontend are stdlib-only.
-#   5. Model: qwen2.5-0.5b-instruct-q8_0.gguf in the repo root
-#      (--download-model fetches it from Hugging Face if missing).
+#   5. Model + server binary as configured in config/ebpf-telem.toml [server]
+#      (--download-model fetches the default GGUF from Hugging Face).
 #   6. Build: eBPF probe (make -C ebpf), daemon (make -C daemon),
 #      cpu_hog noise tool (gcc), llama.cpp CUDA build if llama-server is
 #      missing (cmake -DGGML_CUDA=ON, arch 75 for the GTX 1650).
@@ -103,11 +104,13 @@ else
 fi
 
 # ---------------------------------------------------------------- GPU stack
-step "2/8 GPU stack (NVML)"
+step "2/8 GPU stack (NVML - optional; without it the daemon builds CPU-only)"
+GPU_OK=1
 if have nvidia-smi && nvidia-smi >/dev/null 2>&1; then
     ok "nvidia-smi: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -1)"
 else
-    miss "working NVIDIA driver (nvidia-smi)" "install the NVIDIA driver for your distro"
+    warn "no working NVIDIA driver (nvidia-smi) - GPU telemetry will be disabled"
+    GPU_OK=0
 fi
 NVML_HDR=""
 for d in ${NVML_INC:-} /opt/cuda/targets/x86_64-linux/include \
@@ -115,13 +118,15 @@ for d in ${NVML_INC:-} /opt/cuda/targets/x86_64-linux/include \
     [ -n "$d" ] && [ -f "$d/nvml.h" ] && NVML_HDR="$d/nvml.h" && break
 done
 [ -n "$NVML_HDR" ] && ok "nvml.h: $NVML_HDR" \
-    || miss "nvml.h" "install the CUDA toolkit, or point the build at it: make -C daemon NVML_INC=/path/to/include"
+    || { warn "nvml.h not found - daemon will build in CPU-only mode (make -C daemon NVML=0; install the CUDA toolkit to enable GPU telemetry)"; GPU_OK=0; }
 # NB: no grep -q under pipefail (SIGPIPE false negative); let grep print.
 if ldconfig -p 2>/dev/null | grep 'libnvidia-ml\.so' >/dev/null; then
     ok "libnvidia-ml.so present"
 else
-    miss "libnvidia-ml.so" "install the NVIDIA driver (provides libnvidia-ml)"
+    warn "libnvidia-ml.so not found - CPU-only daemon build (install the NVIDIA driver for GPU telemetry)"
+    GPU_OK=0
 fi
+[ "$GPU_OK" -eq 0 ] && echo "  [info]    this is fine for CPU-inference-only hosts; states 2/3/4 simply never fire"
 
 # ---------------------------------------------------------------- kernel
 step "3/8 kernel features"
@@ -168,18 +173,39 @@ else
         || miss "venv packages" "triton-env/bin/pip install torch matplotlib python-pptx"
 fi
 
+# Read the server binary + model from the config (single source of truth).
+SERVER_BIN="llama.cpp/build/bin/llama-server"
+MODEL="qwen2.5-0.5b-instruct-q8_0.gguf"
+if [ -f config/ebpf-telem.toml ] && have python3; then
+    eval "$(python3 - <<'PY'
+import tomllib
+try:
+    srv = tomllib.load(open("config/ebpf-telem.toml", "rb"))["server"]
+    print("SERVER_BIN=" + repr(srv.get("binary", "")))
+    print("MODEL=" + repr(srv.get("model", "")))
+except Exception:
+    pass
+PY
+)"
+    SERVER_BIN="${SERVER_BIN:-llama.cpp/build/bin/llama-server}"
+    MODEL="${MODEL:-qwen2.5-0.5b-instruct-q8_0.gguf}"
+fi
+
 # ---------------------------------------------------------------- model
 step "5/8 model"
-MODEL="qwen2.5-0.5b-instruct-q8_0.gguf"
 MODEL_URL="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf"
 if [ -f "$MODEL" ]; then
     ok "model: $MODEL ($(du -h "$MODEL" | cut -f1))"
 elif [ "$DOWNLOAD_MODEL" -eq 1 ] && [ "$CHECK_ONLY" -eq 0 ]; then
-    echo "  downloading $MODEL (~650 MB)..."
-    curl -L --fail -o "$MODEL" "$MODEL_URL"
-    ok "model downloaded"
+    if [ "$MODEL" = "qwen2.5-0.5b-instruct-q8_0.gguf" ]; then
+        echo "  downloading $MODEL (~650 MB)..."
+        curl -L --fail -o "$MODEL" "$MODEL_URL"
+        ok "model downloaded"
+    else
+        miss "model file $MODEL" "download it yourself; --download-model only fetches the default Qwen2.5-0.5B GGUF"
+    fi
 else
-    miss "model file $MODEL" "run: scripts/setup.sh --download-model"
+    miss "model file $MODEL (from [server] model in config/ebpf-telem.toml)" "run: scripts/setup.sh --download-model (default model) or place your GGUF and update the config"
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
@@ -190,8 +216,8 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
         || miss "ebpf/llc_probe.bpf.o" "run scripts/setup.sh"
     [ -x benchmarks/noise/cpu_hog ] && ok "cpu_hog built" \
         || miss "benchmarks/noise/cpu_hog" "run scripts/setup.sh"
-    [ -x llama.cpp/build/bin/llama-server ] && ok "llama-server built (CUDA)" \
-        || miss "llama.cpp/build/bin/llama-server" "run scripts/setup.sh (builds llama.cpp; slow first time)"
+    [ -x "$SERVER_BIN" ] && ok "server binary: $SERVER_BIN" \
+        || miss "$SERVER_BIN (from [server] binary in config/ebpf-telem.toml)" "run scripts/setup.sh (builds llama.cpp; slow first time) or fix the config path"
     [ -f controller/controller.py ] && ok "controller package" || miss "controller/" "git checkout / re-clone?"
     [ -f web/server.py ] && ok "frontend (web/)" || miss "web/" "git checkout / re-clone?"
     echo
@@ -215,13 +241,15 @@ echo "-- cpu_hog --"
 gcc -O2 -o benchmarks/noise/cpu_hog benchmarks/noise/cpu_hog.c -lpthread
 ok "benchmarks/noise/cpu_hog"
 echo "-- llama.cpp (CUDA) --"
-if [ -x llama.cpp/build/bin/llama-server ]; then
-    ok "llama-server already built"
-else
+if [ -x "$SERVER_BIN" ]; then
+    ok "server binary present: $SERVER_BIN"
+elif [[ "$SERVER_BIN" == llama.cpp/* ]]; then
     echo "  building llama.cpp with CUDA (first build takes several minutes)..."
     (cd llama.cpp && cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75)
     (cd llama.cpp && cmake --build build -j --target llama-server llama-bench)
     ok "llama-server + llama-bench built"
+else
+    miss "$SERVER_BIN" "config points outside llama.cpp/ - build it yourself or fix [server] binary in config/ebpf-telem.toml"
 fi
 
 # ---------------------------------------------------------------- caps

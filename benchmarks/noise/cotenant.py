@@ -27,10 +27,28 @@ if _REPO_ROOT not in sys.path:
 
 from benchmarks import harness  # noqa: E402
 
-SERVER_BIN = os.path.join(_REPO_ROOT, "llama.cpp", "build", "bin",
-                          "llama-server")
-MODEL = os.path.join(_REPO_ROOT, "qwen2.5-0.5b-instruct-q8_0.gguf")
+CONFIG_TOML = os.path.join(_REPO_ROOT, "config", "ebpf-telem.toml")
 PORT = 8120
+
+
+def _resolve(p):
+    return p if os.path.isabs(p) else os.path.join(_REPO_ROOT, p)
+
+
+def _config_server_defaults():
+    """[server] binary/model from config/ebpf-telem.toml (single source of
+    truth). Returns repo-root-absolute (binary, model)."""
+    try:
+        from controller.profiles import load_config
+        cfg = load_config(CONFIG_TOML)
+        return _resolve(cfg.server_binary), _resolve(cfg.server_model)
+    except FileNotFoundError:
+        raise SystemExit(f"cotenant: config not found: {CONFIG_TOML}")
+    except KeyError as exc:
+        raise SystemExit(f"cotenant: {CONFIG_TOML} is missing the "
+                         f"[server] {exc} key")
+    except Exception as exc:
+        raise SystemExit(f"cotenant: cannot load {CONFIG_TOML}: {exc}")
 
 _stop = False
 
@@ -83,21 +101,34 @@ def main():
                     help="seconds to run; 0 = until SIGTERM (default 0)")
     ap.add_argument("--startup-timeout", type=float, default=60.0,
                     help="seconds to wait for /health (default 60)")
+    ap.add_argument("--server", default=None,
+                    help="llama-server binary (default: [server] binary from "
+                         "config/ebpf-telem.toml)")
+    ap.add_argument("--model", default=None,
+                    help="model file (default: [server] model from "
+                         "config/ebpf-telem.toml)")
     args = ap.parse_args()
 
-    if not os.path.exists(SERVER_BIN):
-        print(f"cotenant: llama-server not found at {SERVER_BIN}; "
+    server_bin, model = args.server, args.model
+    if server_bin is None or model is None:
+        cfg_bin, cfg_model = _config_server_defaults()
+        server_bin = server_bin or cfg_bin
+        model = model or cfg_model
+    server_bin, model = _resolve(server_bin), _resolve(model)
+
+    if not os.path.exists(server_bin):
+        print(f"cotenant: llama-server not found at {server_bin}; "
               f"run scripts/setup.sh first", file=sys.stderr)
         return 1
-    if not os.path.exists(MODEL):
-        print(f"cotenant: model not found at {MODEL}", file=sys.stderr)
+    if not os.path.exists(model):
+        print(f"cotenant: model not found at {model}", file=sys.stderr)
         return 1
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
     ngl = "999" if args.vram_profile == "full" else "8"
-    cmd = [SERVER_BIN, "-m", MODEL, "--port", str(PORT),
+    cmd = [server_bin, "-m", model, "--port", str(PORT),
            "-ngl", ngl, "-fa", "on", "-c", "1024", "-t", "4"]
     server = subprocess.Popen(
         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

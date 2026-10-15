@@ -28,9 +28,6 @@ if REPO_ROOT not in sys.path:
 
 from benchmarks import harness, scenarios, stats  # noqa: E402
 
-SERVER_BIN = os.path.join(REPO_ROOT, "llama.cpp", "build", "bin",
-                          "llama-server")
-MODEL = os.path.join(REPO_ROOT, "qwen2.5-0.5b-instruct-q8_0.gguf")
 DAEMON_BIN = os.path.join(REPO_ROOT, "daemon", "ebpf-telem-daemon")
 CONTROLLER_DIR = os.path.join(REPO_ROOT, "controller")
 CONFIG_TOML = os.path.join(REPO_ROOT, "config", "ebpf-telem.toml")
@@ -149,7 +146,8 @@ class StaticArmContext:
     def run_arm(self, args):
         profile = self.profile_args or ["-ngl", "999", "-fa", "on",
                                         "-c", "2048", "-t", "4"]
-        cmd = [SERVER_BIN, "-m", MODEL, "--port", str(STATIC_PORT)] + profile
+        cmd = [args.server_binary, "-m", args.server_model,
+               "--port", str(STATIC_PORT)] + profile
         cmd += self.extra_args
         proc = popen_tracked(args, cmd, "static_server")
         result = {"samples": [], "server_started": False, "note": None}
@@ -308,13 +306,48 @@ def parse_telemetry(path):
 
 # --- preflight -----------------------------------------------------------------
 
+def load_server_paths():
+    """Load [server] binary/model from config/ebpf-telem.toml (the single
+    source of truth). Returns repo-root-absolute paths. Raises ValueError
+    with a message naming the config key on any problem."""
+    try:
+        from controller.profiles import load_config
+    except ImportError as exc:
+        raise ValueError(f"cannot import controller.profiles ({exc}); "
+                         f"the controller package is required to read "
+                         f"{os.path.relpath(CONFIG_TOML, REPO_ROOT)}")
+    try:
+        cfg = load_config(CONFIG_TOML)
+        binary, model = cfg.server_binary, cfg.server_model
+    except FileNotFoundError:
+        raise ValueError(f"config not found: {CONFIG_TOML}")
+    except KeyError as exc:
+        raise ValueError(f"{os.path.relpath(CONFIG_TOML, REPO_ROOT)} is "
+                         f"missing the [server] {exc} key")
+    except Exception as exc:
+        raise ValueError(f"cannot parse {CONFIG_TOML}: {exc}")
+
+    def _resolve(p):
+        return p if os.path.isabs(p) else os.path.join(REPO_ROOT, p)
+
+    return _resolve(binary), _resolve(model)
+
+
 def preflight(args):
     """Verify required binaries exist; fail with actionable messages."""
     errors = []
-    if not os.path.exists(SERVER_BIN):
-        errors.append(f"llama-server not found at {SERVER_BIN}")
-    if not os.path.exists(MODEL):
-        errors.append(f"model not found at {MODEL}")
+    try:
+        args.server_binary, args.server_model = load_server_paths()
+        if not os.path.exists(args.server_binary):
+            errors.append(f"llama-server not found at {args.server_binary} "
+                          f"(from [server] binary in "
+                          f"{os.path.relpath(CONFIG_TOML, REPO_ROOT)})")
+        if not os.path.exists(args.server_model):
+            errors.append(f"model not found at {args.server_model} "
+                          f"(from [server] model in "
+                          f"{os.path.relpath(CONFIG_TOML, REPO_ROOT)})")
+    except ValueError as exc:
+        errors.append(str(exc))
     if not os.path.exists(DAEMON_BIN):
         errors.append(f"daemon not found at {DAEMON_BIN}")
     if not os.path.isdir(CONTROLLER_DIR):

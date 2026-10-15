@@ -32,8 +32,8 @@ class ProfilesTest(unittest.TestCase):
     def test_argv_full_exact(self):
         argv = render_argv(self.cfg, self.cfg.profiles["full"])
         self.assertEqual(argv, [
-            "llama.cpp/build/bin/llama-server",
-            "-m", "qwen2.5-0.5b-instruct-q8_0.gguf",
+            self.cfg.server_binary,
+            "-m", self.cfg.server_model,
             "--port", "8110",
             "-ngl", "999", "-fa", "on", "-c", "2048",
             "-t", "4", "-b", "512", "-ub", "512",
@@ -42,8 +42,8 @@ class ProfilesTest(unittest.TestCase):
     def test_argv_reduced_exact(self):
         argv = render_argv(self.cfg, self.cfg.profiles["reduced"])
         self.assertEqual(argv, [
-            "llama.cpp/build/bin/llama-server",
-            "-m", "qwen2.5-0.5b-instruct-q8_0.gguf",
+            self.cfg.server_binary,
+            "-m", self.cfg.server_model,
             "--port", "8111",
             "-ngl", "8", "-fa", "on", "-c", "1024",
             "-t", "4", "-b", "256", "-ub", "256",
@@ -52,8 +52,8 @@ class ProfilesTest(unittest.TestCase):
     def test_argv_lowpower_exact(self):
         argv = render_argv(self.cfg, self.cfg.profiles["lowpower"])
         self.assertEqual(argv, [
-            "llama.cpp/build/bin/llama-server",
-            "-m", "qwen2.5-0.5b-instruct-q8_0.gguf",
+            self.cfg.server_binary,
+            "-m", self.cfg.server_model,
             "--port", "8112",
             "-ngl", "4", "-fa", "on", "-c", "1024",
             "-t", "2", "-b", "128", "-ub", "128",

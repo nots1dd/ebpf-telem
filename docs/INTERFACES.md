@@ -143,8 +143,28 @@ ebpf-telem-daemon [options]
   -h, --help              usage
 ```
 
-Exit codes: 0 clean shutdown (SIGINT/SIGTERM), 1 arg/usage error, 2 NVML init
-failure, 3 unexpected internal error.
+Exit codes: 0 clean shutdown (SIGINT/SIGTERM), 1 arg/usage error, 3 unexpected
+internal error. (2 was "NVML init failure" - retired: NVML is optional; on
+init failure or in the NO_NVML build the daemon logs once and continues with
+all gpu metrics null.)
+
+### Daemon build variants (NVML)
+
+`make -C daemon` takes an NVML knob for hosts without an NVIDIA GPU:
+
+- `NVML=auto` (default): NVML is compiled in when nvml.h (searched:
+  `$NVML_INC`, `/opt/cuda/targets/x86_64-linux/include`,
+  `/usr/local/cuda/include`, `/usr/include`) AND `libnvidia-ml.so`
+  (`$NVML_LIB`, `/usr/lib`, `/usr/lib/x86_64-linux-gnu`, `/usr/lib64`) are
+  both present; otherwise the no-NVML variant is built.
+- `NVML=1`: require NVML; the build fails with a clear message if not found.
+- `NVML=0`: force the no-NVML build (`-DNO_NVML`, no `-lnvidia-ml`).
+
+The chosen variant is printed during the build. In the no-NVML variant the
+daemon runs CPU-only: init succeeds, every gpu metric is null (schema
+intact), states 2/3/4 never fire, and CPU-inference decisions (state 1)
+work unchanged. Verify with:
+`make -C daemon clean && make -C daemon NVML=0 && make -C daemon test`.
 
 ### Simulate file format
 

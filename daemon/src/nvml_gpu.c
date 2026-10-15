@@ -1,8 +1,30 @@
 #include "nvml_gpu.h"
 
-#include <nvml.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifdef NO_NVML
+
+/*
+ * No-NVML stub (CPU-inference-only hosts): init succeeds, every sample
+ * reports all metrics unavailable (available=0), states 2/3/4 never fire.
+ */
+int nvml_gpu_init(void) { return 0; }
+
+int nvml_gpu_available(void) { return 0; }
+
+int nvml_gpu_sample(gpu_sample_t* s, const pidset_t* exclude)
+{
+  (void)exclude;
+  memset(s, 0, sizeof(*s)); /* available=0, everything null/zero */
+  return 0;
+}
+
+void nvml_gpu_shutdown(void) {}
+
+#else /* NO_NVML */
+
+#include <nvml.h>
 
 /* SW/HW thermal slowdown bits of the clocks-event-reasons bitmask. The
  * names exist in the NVML 13 header; define fallbacks for older headers. */
@@ -19,11 +41,13 @@
 #define MB (1024ULL * 1024ULL)
 
 static nvmlDevice_t g_dev;
+static int          g_nvml_ok;
 
 int nvml_gpu_init(void)
 {
   nvmlReturn_t r = nvmlInit_v2();
 
+  g_nvml_ok = 0;
   if (r != NVML_SUCCESS)
   {
     fprintf(stderr, "nvml: init failed: %s\n", nvmlErrorString(r));
@@ -36,8 +60,11 @@ int nvml_gpu_init(void)
     nvmlShutdown();
     return -1;
   }
+  g_nvml_ok = 1;
   return 0;
 }
+
+int nvml_gpu_available(void) { return g_nvml_ok; }
 
 /* Sum VRAM of all compute + graphics processes into *out_mb, skipping
  * PIDs in the exclusion set (own pool members, INTERFACES.md §3a). A C+G
@@ -92,6 +119,9 @@ int nvml_gpu_sample(gpu_sample_t* s, const pidset_t* exclude)
   nvmlReturn_t       r;
 
   memset(s, 0, sizeof(*s));
+  s->available = g_nvml_ok;
+  if (!g_nvml_ok)
+    return 0;
 
   /* NVML 13 deprecated nvmlDeviceGetTemperature in favor of the
    * versioned-struct variant; use whichever the header provides. */
@@ -160,4 +190,10 @@ int nvml_gpu_sample(gpu_sample_t* s, const pidset_t* exclude)
   return 0;
 }
 
-void nvml_gpu_shutdown(void) { nvmlShutdown(); }
+void nvml_gpu_shutdown(void)
+{
+  if (g_nvml_ok)
+    nvmlShutdown();
+}
+
+#endif /* NO_NVML */

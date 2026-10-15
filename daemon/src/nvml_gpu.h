@@ -14,6 +14,8 @@
  */
 typedef struct
 {
+  int available; /* 0 in the NO_NVML build / init failure:
+                    every metric is null/unavailable */
   unsigned           temp_c;
   unsigned           sm_clock_mhz;
   unsigned           sm_clock_max_mhz;
@@ -30,8 +32,12 @@ typedef struct
   double             power_w;
 } gpu_sample_t;
 
-/* Returns 0 on success, -1 on init failure (daemon exit code 2). */
+/* Returns 0 on success, -1 on init failure. In the NO_NVML build init is a
+ * no-op success and every sample reports available=0. */
 int nvml_gpu_init(void);
+/* 1 when a real GPU is being sampled (NVML build + init succeeded),
+ * 0 in the NO_NVML build or after init failure. */
+int nvml_gpu_available(void);
 /* exclude may be NULL (empty set: count every GPU process). */
 int  nvml_gpu_sample(gpu_sample_t* s, const pidset_t* exclude);
 void nvml_gpu_shutdown(void);

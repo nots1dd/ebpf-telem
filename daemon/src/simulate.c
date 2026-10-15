@@ -150,6 +150,7 @@ int sim_next(sim_t* s, cpu_metrics_t* cpu, gpu_sample_t* gpu, int* sleep_ms)
     cpu->foreign_hog_count      = s->foreign_hog_count;
 
     memset(gpu, 0, sizeof(*gpu));
+    gpu->available         = 1; /* simulated GPU metrics are real decisions input */
     gpu->temp_c            = (unsigned)s->temp_c;
     gpu->sm_clock_mhz      = (unsigned)s->sm_clock_mhz;
     gpu->sm_clock_max_mhz  = SIM_SM_CLOCK_MAX_MHZ;

@@ -188,14 +188,23 @@ static state_input_t make_input(const cpu_metrics_t* cpu, const gpu_sample_t* gp
   in.watched_llc_avail      = cpu->watched_llc_avail;
   in.watched_llc_miss_pct   = cpu->watched_llc_miss_pct;
   in.foreign_hog_count      = cpu->foreign_hog_count;
-  in.util_gpu_pct           = gpu->util_gpu_pct;
-  in.other_proc_count       = gpu->other_proc_count;
-  in.mem_free_mb            = (double)gpu->mem_free_mb;
-  in.other_proc_mem_mb      = (double)gpu->other_proc_mem_mb;
-  in.temp_c                 = gpu->temp_c;
-  in.sm_clock_mhz           = gpu->sm_clock_mhz;
-  in.sm_clock_max_mhz       = gpu->sm_clock_max_mhz;
-  in.throttle_thermal       = gpu->thermal_active;
+  if (gpu->available)
+  {
+    in.util_gpu_pct      = gpu->util_gpu_pct;
+    in.other_proc_count  = gpu->other_proc_count;
+    in.mem_free_mb       = (double)gpu->mem_free_mb;
+    in.other_proc_mem_mb = (double)gpu->other_proc_mem_mb;
+    in.temp_c            = gpu->temp_c;
+    in.sm_clock_mhz      = gpu->sm_clock_mhz;
+    in.sm_clock_max_mhz  = gpu->sm_clock_max_mhz;
+    in.throttle_thermal  = gpu->thermal_active;
+  }
+  else
+  {
+    /* GPU unavailable (NO_NVML build / init failure): neutral inputs so
+     * states 2/3/4 never fire. */
+    in.mem_free_mb = 1e9;
+  }
   return in;
 }
 
@@ -290,8 +299,9 @@ static int run_real(const args_t* a, const thresholds_t* th)
   memset(&exclude, 0, sizeof(exclude));
   watch_init(&watcher);
 
-  if (nvml_gpu_init() != 0)
-    return EXIT_NVML;
+  nvml_gpu_init(); /* never fatal: GPU telemetry is optional */
+  if (!nvml_gpu_available())
+    fprintf(stderr, "no NVML: GPU telemetry disabled (CPU-inference mode)\n");
   if (proc_cpu_init(&proc) != 0)
   {
     fprintf(stderr, "proc: /proc/stat init failed\n");

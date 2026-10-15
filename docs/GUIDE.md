@@ -238,6 +238,8 @@ controller's action log).
 
 ```bash
 bash scripts/setup.sh          # build: eBPF probe, daemon, noise tools; checks llama-server + model
+                               # (no NVIDIA host? the daemon builds a CPU-only variant:
+                               #  make -C daemon NVML=0  - or let NVML=auto detect it)
 sudo setcap cap_bpf,cap_perfmon+ep daemon/ebpf-telem-daemon   # optional: full eBPF/LLC metrics
 
 bash scripts/demo.sh           # ~4-minute guided demo: each noise phase measures

@@ -54,25 +54,41 @@ static int print_row(char* buf, size_t cap, const telemetry_row_t* r)
     n += snprintf(buf + n, cap - (size_t)n, "null");
   n += snprintf(buf + n, cap - (size_t)n, ",\"foreign_hog_count\":%d", r->cpu.foreign_hog_count);
 
-  n += snprintf(buf + n, cap - (size_t)n,
-                "},\"gpu\":{\"temp_c\":%u,\"sm_clock_mhz\":%u,"
-                "\"sm_clock_max_mhz\":%u,\"mem_clock_mhz\":%u,"
-                "\"util_gpu_pct\":%u,\"util_mem_pct\":%u,"
-                "\"mem_used_mb\":%llu,\"mem_free_mb\":%llu,"
-                "\"other_proc_mem_mb\":%llu,\"other_proc_count\":%d,"
-                "\"throttle_reasons\":\"0x%llx\","
-                "\"thermal_active\":%s,\"power_w\":",
-                r->gpu.temp_c, r->gpu.sm_clock_mhz, r->gpu.sm_clock_max_mhz, r->gpu.mem_clock_mhz,
-                r->gpu.util_gpu_pct, r->gpu.util_mem_pct, r->gpu.mem_used_mb, r->gpu.mem_free_mb,
-                r->gpu.other_proc_mem_mb, r->gpu.other_proc_count, r->gpu.throttle_reasons,
-                r->gpu.thermal_active ? "true" : "false");
-  if (r->gpu.power_avail)
-    n += snprintf(buf + n, cap - (size_t)n, "%.1f", r->gpu.power_w);
+  if (!r->gpu.available)
+  {
+    /* NO_NVML build / init failure: schema intact, all values null. */
+    n += snprintf(buf + n, cap - (size_t)n,
+                  "},\"gpu\":{\"temp_c\":null,\"sm_clock_mhz\":null,"
+                  "\"sm_clock_max_mhz\":null,\"mem_clock_mhz\":null,"
+                  "\"util_gpu_pct\":null,\"util_mem_pct\":null,"
+                  "\"mem_used_mb\":null,\"mem_free_mb\":null,"
+                  "\"other_proc_mem_mb\":null,\"other_proc_count\":0,"
+                  "\"throttle_reasons\":null,"
+                  "\"thermal_active\":false,\"power_w\":null}");
+  }
   else
-    n += snprintf(buf + n, cap - (size_t)n, "null");
+  {
+    n += snprintf(buf + n, cap - (size_t)n,
+                  "},\"gpu\":{\"temp_c\":%u,\"sm_clock_mhz\":%u,"
+                  "\"sm_clock_max_mhz\":%u,\"mem_clock_mhz\":%u,"
+                  "\"util_gpu_pct\":%u,\"util_mem_pct\":%u,"
+                  "\"mem_used_mb\":%llu,\"mem_free_mb\":%llu,"
+                  "\"other_proc_mem_mb\":%llu,\"other_proc_count\":%d,"
+                  "\"throttle_reasons\":\"0x%llx\","
+                  "\"thermal_active\":%s,\"power_w\":",
+                  r->gpu.temp_c, r->gpu.sm_clock_mhz, r->gpu.sm_clock_max_mhz, r->gpu.mem_clock_mhz,
+                  r->gpu.util_gpu_pct, r->gpu.util_mem_pct, r->gpu.mem_used_mb, r->gpu.mem_free_mb,
+                  r->gpu.other_proc_mem_mb, r->gpu.other_proc_count, r->gpu.throttle_reasons,
+                  r->gpu.thermal_active ? "true" : "false");
+    if (r->gpu.power_avail)
+      n += snprintf(buf + n, cap - (size_t)n, "%.1f", r->gpu.power_w);
+    else
+      n += snprintf(buf + n, cap - (size_t)n, "null");
+    n += snprintf(buf + n, cap - (size_t)n, "}");
+  }
 
   n += snprintf(buf + n, cap - (size_t)n,
-                "},\"filtered\":{\"runq_ema\":%.1f,\"llc_miss_ema\":", r->runq_ema);
+                ",\"filtered\":{\"runq_ema\":%.1f,\"llc_miss_ema\":", r->runq_ema);
   if (r->cpu.llc_avail)
     n += snprintf(buf + n, cap - (size_t)n, "%.1f", r->llc_miss_ema);
   else

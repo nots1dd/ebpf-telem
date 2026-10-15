@@ -378,13 +378,27 @@ class RunManager:
 
 # ------------------------------------------------------------------ recovery
 
-RECOVER_BASENAMES = ("llama-server", "cpu_hog", "ebpf-telem-daemon")
 RECOVER_SUBSTRINGS = ("gpu_burn.py", "controller.controller")
 RECOVER_PORTS = [PROXY_PORT, 8110, 8111, 8112, 8113, STATIC_DEMO_PORT]
 
 
+def recover_basenames() -> tuple[str, ...]:
+    """Process basenames to kill on recovery. The server basename comes from
+    [server] binary in the config so a repointed/differently-built binary is
+    still found; falls back to the shipped default's basename."""
+    names = {"cpu_hog", "ebpf-telem-daemon"}
+    try:
+        with open(CONFIG_PATH, "rb") as fh:
+            cfg = tomllib.load(fh)
+        names.add(os.path.basename(str(cfg["server"]["binary"])))
+    except (OSError, ValueError, KeyError):
+        names.add("llama-server")
+    return tuple(sorted(names))
+
+
 def recover() -> dict:
-    pids = find_pids(basenames=RECOVER_BASENAMES, substrings=RECOVER_SUBSTRINGS)
+    pids = find_pids(basenames=recover_basenames(),
+                     substrings=RECOVER_SUBSTRINGS)
     killed = []
     for pid in pids:
         try:
