@@ -1,9 +1,9 @@
 # States and Profiles
 
-This document defines the five hardware states, the three server profiles
-they map to, and the reasoning behind every parameter. The machine-readable
-versions live in `daemon/src/config.c` (thresholds) and
-`config/ebpf-telem.toml` (profiles and policy).
+This document defines the five hardware states, the four server profiles
+they map to (as shipped; the set is config-driven), and the reasoning behind
+every parameter. The machine-readable versions live in `daemon/src/config.c`
+(thresholds) and `config/ebpf-telem.toml` (profiles and policy).
 
 All thresholds are tunable: daemon via `--config FILE` (flat `key = value`),
 controller via the TOML. Nothing here is sacred - the values below are the
@@ -87,13 +87,15 @@ lets the card near 83 C, so the state is exercised via `--simulate` and unit
 tests rather than live; on a fanless/laptop Turing it is the path that
 prevents thermal shutdown.
 
-## 2. The three profiles
+## 2. The profiles
 
 Profiles are pre-spawned `llama-server` processes. Only startup knobs exist
 in llama.cpp, which is exactly why the pool exists: the knobs that matter are
-baked in before traffic arrives.
+baked in before traffic arrives. The shipped set is full / full_cpu_dim /
+reduced / lowpower; the first and last two are the structural ones,
+full_cpu_dim is a shipped experiment (see its entry).
 
-### `full` (port 8110) - states 0, 1, 3
+### `full` (port 8110) - states 0, 3
 
 ```
 -ngl 999 -fa on -c 2048 -t 4 -b 512 -ub 512
@@ -134,6 +136,18 @@ a co-tenant holds 3.2 GB of the card.
 | `-t 2` | 2 threads | CPU does most of the compute now; 2 threads also cap host power |
 | `-b/-ub 128` | small batches | small GPU dispatches, low energy per step |
 
+### `full_cpu_dim` (port 8113) - state 1 (as shipped)
+
+```
+-ngl 999 -fa on -c 1024 -t 4 -b 512 -ub 512
+```
+
+Same full GPU offload as `full` with a halved context: identical decode
+speed, smaller host-side footprint (KV + buffers) while the CPU is under
+pressure. Safe experiment: with the gate, state 1 never fires during normal
+GPU-bound serving anyway. Swap the mapping back to `full` in
+`[policy].state_profile` to disable it.
+
 ## 3. The mapping (policy table)
 
 From `config/ebpf-telem.toml`:
@@ -141,17 +155,20 @@ From `config/ebpf-telem.toml`:
 | State | Profile | Admission | Governor |
 |---|---|---|---|
 | 0 HEALTHY | full | unlimited | off |
-| 1 CPU_CONTENTION | full | unlimited | pin + contain |
+| 1 CPU_CONTENTION | full_cpu_dim | unlimited | pin + contain (all threads) |
 | 2 VRAM_PRESSURE | reduced | 2 | off |
 | 3 GPU_COMPUTE_CONTENDED | full | 1 | off |
 | 4 THERMAL_THROTTLED | lowpower | 2 | off |
 
-Note the deliberate pattern: **only GPU-rooted states (2, 4) change the
-server profile**, because only GPU-rooted problems are things a server
-configuration can fix. CPU contention gets scheduler levers; GPU SM
-contention gets admission control; everything else stays on the full profile.
-This is the lesson the design is built around: do not restart servers for
-problems the server cannot influence.
+The pattern: profile switches only happen where a server configuration can
+actually change the outcome. VRAM pressure and thermal are GPU-rooted, so
+they switch profiles. GPU SM contention gets admission control. CPU
+contention gets scheduler levers; the shipped config additionally maps it to
+`full_cpu_dim` (same full GPU offload, halved context) as an experiment in
+trimming host-side footprint - the gate means this only ever activates while
+the server is genuinely CPU-busy.
+The design rule: do not restart servers for problems the server cannot
+influence.
 
 ## 4. Tuning guide
 
@@ -159,15 +176,15 @@ problems the server cannot influence.
   a state to it in `[policy].state_profile`. The pool spawns it, the demo
   lists it, and the proxy can target it - no other code changes. Mind the
   VRAM budget: every pool member is resident, so total pool VRAM must leave
-  room for the pressure profile to matter. (Example in the shipped config:
-  `full_cpu_dim` = full offload with a halved context, mapped to
-  CPU_CONTENTION.)
+  room for the pressure profile to matter.
 - **Different model size**: update the profiles' `-ngl`/`-c` so `reduced`
   still fits the enter threshold's gap, and re-derive `vram_free_enter_mb` as
   (full profile footprint + ~250 MB margin).
 - **Bigger host CPU**: scale `cpu_runq_enter`/`cpu_runq_exit` with logical
-  CPUs (~1.5x / ~1x core count), and `cpu_governor_cores` to keep at least
-  one physical core for the rest of the system.
+  CPUs (~1.5x / ~1x core count), `cpu_watch_busy_enter_pct` with the server's
+  thread count (`-t` x 100% is the CPU-inference ceiling), and
+  `cpu_governor_cores` to keep at least one physical core for the rest of
+  the system.
 - **False transitions**: raise `enter_dwell_cycles` or widen the hysteresis
   gap before touching thresholds - noise rejection is the dwell timer's job.
 - **False thermal trips on weird drivers**: drop the clock-fraction trigger
